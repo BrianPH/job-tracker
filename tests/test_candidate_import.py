@@ -1,6 +1,7 @@
 """Offline tests for the candidate.yaml import helper (issue #9): a fixed fake
 LLM reply, never a live call, matching the acceptance criteria
 ("tested against a fixture, not a live LLM call")."""
+import io
 import json
 import shutil
 import sys
@@ -8,6 +9,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import docx
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -15,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import import_candidate  # noqa: E402  -- root-level CLI script
 from jobtracker.candidate_import import (  # noqa: E402
     CandidateImportError,
+    docx_bytes_to_text,
     draft_candidate_from_text,
     write_candidate_draft,
 )
@@ -50,6 +53,170 @@ FIXTURE_REPLY = json.dumps({
     "languages": [{"name": "Engels", "name_en": "English", "level": "Vloeiend", "level_en": "Fluent"}],
     "highlights": [],
 })
+
+
+def _build_docx_bytes(paragraphs) -> bytes:
+    doc = docx.Document()
+    for text in paragraphs:
+        doc.add_paragraph(text)
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def _build_docx_bytes_with_table(heading: str, table_rows) -> bytes:
+    """A heading paragraph followed by a table -- the layout a two-column
+    resume template typically uses, which `doc.paragraphs` alone cannot
+    see into (it only walks top-level paragraphs, never table cells)."""
+    doc = docx.Document()
+    doc.add_paragraph(heading)
+    table = doc.add_table(rows=len(table_rows), cols=len(table_rows[0]))
+    for row_idx, row_values in enumerate(table_rows):
+        for col_idx, value in enumerate(row_values):
+            table.cell(row_idx, col_idx).text = value
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# docx_bytes_to_text: the /settings/candidate upload path's input prep       #
+# --------------------------------------------------------------------------- #
+def test_docx_bytes_to_text_extracts_paragraphs():
+    data = _build_docx_bytes(["Alex Example", "", "Software Developer, Example Corp"])
+    text = docx_bytes_to_text(data)
+    assert "Alex Example" in text
+    assert "Software Developer, Example Corp" in text
+    print("PASS test_docx_bytes_to_text_extracts_paragraphs")
+
+
+def test_docx_bytes_to_text_skips_blank_paragraphs():
+    data = _build_docx_bytes(["First line.", "   ", "", "Second line."])
+    text = docx_bytes_to_text(data)
+    lines = text.split("\n")
+    assert lines == ["First line.", "Second line."]
+    print("PASS test_docx_bytes_to_text_skips_blank_paragraphs")
+
+
+def test_docx_bytes_to_text_strips_padded_whitespace():
+    # Pins the per-line .strip() specifically -- a test that only checks
+    # blank lines are skipped would still pass if the strip were removed.
+    data = _build_docx_bytes(["  Padded line  ", "Unpadded line"])
+    text = docx_bytes_to_text(data)
+    assert text.split("\n") == ["Padded line", "Unpadded line"]
+    print("PASS test_docx_bytes_to_text_strips_padded_whitespace")
+
+
+def test_docx_bytes_to_text_reads_table_content():
+    # The layout risk this function exists to handle: a table-based resume
+    # (two-column templates, including several of Word's own built-ins)
+    # must not collapse to just the heading above the table.
+    data = _build_docx_bytes_with_table(
+        "Curriculum Vitae",
+        [["Name", "Alex Example"],
+         ["Role", "Software Developer, Example Corp"],
+         ["Education", "BSc Computer Science"]])
+    text = docx_bytes_to_text(data)
+    assert "Curriculum Vitae" in text
+    assert "Alex Example" in text
+    assert "Software Developer, Example Corp" in text
+    assert "BSc Computer Science" in text
+    print("PASS test_docx_bytes_to_text_reads_table_content")
+
+
+def test_docx_bytes_to_text_dedupes_horizontally_merged_cells():
+    # row.cells returns the SAME cell object once per grid position it
+    # spans -- a full-width section header (the most common merge in a
+    # resume template) must not be emitted once per column it spans.
+    doc = docx.Document()
+    table = doc.add_table(rows=2, cols=3)
+    header = table.cell(0, 0).merge(table.cell(0, 1)).merge(table.cell(0, 2))
+    header.text = "WORK EXPERIENCE"
+    table.cell(1, 0).text = "2019"
+    table.cell(1, 1).text = "Developer"
+    table.cell(1, 2).text = "Example Corp"
+    buf = io.BytesIO()
+    doc.save(buf)
+    text = docx_bytes_to_text(buf.getvalue())
+    assert text.count("WORK EXPERIENCE") == 1, text
+    assert "2019" in text and "Developer" in text and "Example Corp" in text
+    print("PASS test_docx_bytes_to_text_dedupes_horizontally_merged_cells")
+
+
+def test_docx_bytes_to_text_dedupes_vertically_merged_cells():
+    # A vertically-merged label column (e.g. a date or category spanning
+    # several role rows) must not get interleaved between every value in
+    # the adjacent column -- that scrambles which value belongs to which
+    # row in the text handed to the LLM, which is worse than the
+    # horizontal case: it looks like a real (wrong) fact, not just noise.
+    doc = docx.Document()
+    table = doc.add_table(rows=3, cols=2)
+    label = table.cell(0, 0).merge(table.cell(1, 0)).merge(table.cell(2, 0))
+    label.text = "SKILLS"
+    table.cell(0, 1).text = "Python"
+    table.cell(1, 1).text = "FastAPI"
+    table.cell(2, 1).text = "SQL"
+    buf = io.BytesIO()
+    doc.save(buf)
+    text = docx_bytes_to_text(buf.getvalue())
+    assert text.split("\n") == ["SKILLS", "Python", "FastAPI", "SQL"], text
+    print("PASS test_docx_bytes_to_text_dedupes_vertically_merged_cells")
+
+
+def test_docx_bytes_to_text_reads_nested_tables():
+    # A table nested inside a cell is the same silent-partial-loss shape
+    # as the original top-level bug, one level deeper.
+    doc = docx.Document()
+    outer = doc.add_table(rows=1, cols=1)
+    outer.cell(0, 0).text = "OUTER"
+    nested = outer.cell(0, 0).add_table(rows=1, cols=1)
+    nested.cell(0, 0).text = "NESTED VALUE"
+    buf = io.BytesIO()
+    doc.save(buf)
+    text = docx_bytes_to_text(buf.getvalue())
+    assert "OUTER" in text and "NESTED VALUE" in text
+    print("PASS test_docx_bytes_to_text_reads_nested_tables")
+
+
+def test_docx_bytes_to_text_rejects_non_docx_bytes():
+    try:
+        docx_bytes_to_text(b"this is not a docx file at all")
+    except CandidateImportError as e:
+        # Pinned to the specific branch, not just ".docx" -- the OTHER
+        # error message (empty document) also ends in "not actually a
+        # .docx.", so asserting on that substring alone doesn't actually
+        # confirm this is the "couldn't read it at all" branch.
+        assert "Could not read" in str(e)
+    else:
+        raise AssertionError("expected CandidateImportError")
+    print("PASS test_docx_bytes_to_text_rejects_non_docx_bytes")
+
+
+def test_docx_bytes_to_text_rejects_non_bytes_input():
+    # A caller bug (e.g. passing the str a file.read() in text mode would
+    # give, instead of bytes) must raise TypeError directly -- not get
+    # caught by the broad except and misreported as the user's fault.
+    try:
+        docx_bytes_to_text("not bytes")
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("expected TypeError")
+    print("PASS test_docx_bytes_to_text_rejects_non_bytes_input")
+
+
+def test_docx_bytes_to_text_rejects_empty_document():
+    # A real .docx with only blank/whitespace paragraphs (e.g. a template
+    # the user forgot to fill in, or a scanned/image-only document opened
+    # and re-saved as .docx) must not silently send an empty CV to the LLM.
+    data = _build_docx_bytes(["", "   ", "\t"])
+    try:
+        docx_bytes_to_text(data)
+    except CandidateImportError as e:
+        assert "No text could be extracted" in str(e)
+    else:
+        raise AssertionError("expected CandidateImportError")
+    print("PASS test_docx_bytes_to_text_rejects_empty_document")
 
 
 def _fixed_caller(system, user):
@@ -246,6 +413,16 @@ def test_cli_exits_nonzero_for_missing_input_file():
 
 
 if __name__ == "__main__":
+    test_docx_bytes_to_text_extracts_paragraphs()
+    test_docx_bytes_to_text_skips_blank_paragraphs()
+    test_docx_bytes_to_text_strips_padded_whitespace()
+    test_docx_bytes_to_text_reads_table_content()
+    test_docx_bytes_to_text_dedupes_horizontally_merged_cells()
+    test_docx_bytes_to_text_dedupes_vertically_merged_cells()
+    test_docx_bytes_to_text_reads_nested_tables()
+    test_docx_bytes_to_text_rejects_non_docx_bytes()
+    test_docx_bytes_to_text_rejects_non_bytes_input()
+    test_docx_bytes_to_text_rejects_empty_document()
     test_draft_candidate_from_text_parses_valid_reply()
     test_draft_candidate_from_text_tolerates_markdown_fence()
     test_draft_candidate_from_text_rejects_invalid_json()

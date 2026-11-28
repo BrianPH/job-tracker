@@ -1,17 +1,21 @@
-"""One-time import helper (issue #9): draft a candidate.yaml-shaped dict from
-raw CV text via an LLM, for manual review before it becomes your real
-config/candidate.yaml.
+"""Import helper (issue #9, extended by the candidate-profile-upload plan):
+draft a candidate.yaml-shaped dict from raw CV text via an LLM, for manual
+review before it becomes the candidate's real profile.
 
-This module never writes to config/candidate.yaml itself -- write_candidate_draft
-always takes an explicit output path, so the normal flow is:
-    python import_candidate.py my_cv.txt --out config/candidate.draft.yaml
-then you read the draft, fix anything wrong or missing, and rename/copy it to
-config/candidate.yaml by hand. After that, candidate.yaml is the single
-source of facts; this importer is a one-time bootstrap, not something the
-app runs on a schedule.
+Two callers:
+- import_candidate.py (the original one-time CLI bootstrap): reads a
+  plain-text CV file, writes the draft to a file for manual review, then
+  you rename/copy it to config/candidate.yaml by hand. write_candidate_draft
+  never writes to config/candidate.yaml itself, on purpose.
+- /settings/candidate (the web upload path, see
+  /workspace/plans/job-tracker-candidate-profile-upload.md): the resume
+  arrives as an uploaded .docx, not a plain-text file -- docx_bytes_to_text()
+  below is the only new piece that caller needs; draft_candidate_from_text()
+  and the validation it does are unchanged and shared by both.
 """
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from typing import Callable
@@ -51,7 +55,110 @@ REQUIRED_TOP_LEVEL = ("personal", "experience", "education", "skills", "language
 
 
 class CandidateImportError(ValueError):
-    """Raised when the LLM reply can't be parsed into the candidate.yaml shape."""
+    """Raised for any input problem that's safe to show verbatim to the
+    person uploading: the LLM reply can't be parsed into the candidate.yaml
+    shape, OR (docx_bytes_to_text() below) the uploaded file can't be read
+    as a .docx, or has no extractable text."""
+
+
+def _iter_block_items(doc):
+    """Yields each top-level paragraph/table child of a docx.Document's body,
+    IN DOCUMENT ORDER -- `doc.paragraphs` alone only sees top-level
+    paragraphs and silently skips anything inside a table. A resume is the
+    document type most likely to be table-laid-out (two-column templates,
+    including several of Word's own built-ins), so a reader that only
+    walks .paragraphs can drop almost the entire document while still
+    returning SOME text -- e.g. a one-line heading above a 3-row table
+    holding the real contact/experience/education content -- which looks
+    like success, not failure. This is the standard python-docx recipe for
+    document-order iteration (its own FAQ: "Iterating through tables and
+    paragraphs in document order")."""
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+    for child in doc.element.body.iterchildren():
+        if child.tag == qn("w:p"):
+            yield Paragraph(child, doc)
+        elif child.tag == qn("w:tbl"):
+            yield Table(child, doc)
+
+
+def _block_text_lines(block) -> list[str]:
+    """Non-blank text lines from one block item. A table has no single
+    "text" -- flattened cell by cell, row by row, which is the right shape
+    for a resume table (each cell is usually one field or one bullet).
+
+    A merged cell (horizontal OR vertical) is NOT a separate object per
+    grid position it spans -- `row.cells` returns the SAME cell once per
+    position, so a naive walk emits a horizontally-merged section header
+    N times (noise) and interleaves a vertically-merged label between
+    every value in the column next to it (data corruption: a date column
+    merged alongside several role rows scrambles date/role adjacency in
+    the text handed to draft_candidate_from_text, which the "extract ONLY
+    stated facts" LLM prompt then treats as a real fact). Deduped on the
+    cell's underlying XML element (`cell._tc`), which keeps a reference
+    alive -- NOT on `id(cell._tc)`: `cell._tc` constructs a fresh Python
+    wrapper each access, so CPython can recycle that id() after the
+    wrapper is garbage-collected and silently collide with (and drop) an
+    unrelated later cell. Recurses into any table nested inside a cell for
+    the same reason -- a table-within-a-cell is the same silent-partial-loss
+    shape one level deeper."""
+    from docx.table import Table
+    if isinstance(block, Table):
+        lines, seen = [], set()
+        for row in block.rows:
+            for cell in row.cells:
+                if cell._tc in seen:
+                    continue
+                seen.add(cell._tc)
+                lines += [p.text.strip() for p in cell.paragraphs if p.text.strip()]
+                for nested_table in cell.tables:
+                    lines += _block_text_lines(nested_table)
+        return lines
+    return [block.text.strip()] if block.text.strip() else []
+
+
+def docx_bytes_to_text(data: bytes) -> str:
+    """Plain text from an in-memory .docx file -- an uploaded resume or
+    cover letter arrives from /settings/candidate as uploaded bytes, never
+    written to disk, so this takes bytes rather than a Path. Walks the
+    document in order via _iter_block_items(), including tables -- NOT the
+    same approach as generator.example_letter_text()'s plain `doc.paragraphs`
+    join for Solliciteren/Motivatie.docx, which is flowing prose (a cover
+    letter), not the tabular layout a resume typically has; kept as its own
+    function since the two inputs' shape and failure handling genuinely
+    differ (a missing style-example file there is normal and silent; a
+    user explicitly chose this file, so failure here must be loud).
+
+    Known limitation: headers and footers are NOT read (some resume
+    templates put name/contact info there) -- a deliberate choice, since
+    footers are mostly page-number noise and this only matters for
+    personal.email/personal.phone, neither of which is required for a
+    valid import (only personal.name is). A paragraph wrapped in a
+    content control (w:sdt) is also skipped -- the same blind spot
+    `doc.paragraphs` itself has, not something this function introduces;
+    a document built entirely from content controls still fails loudly
+    (CandidateImportError), never silently."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"docx_bytes_to_text() expects bytes, got {type(data).__name__}")
+    import docx
+    try:
+        doc = docx.Document(io.BytesIO(data))
+    except Exception as e:  # noqa: BLE001 - python-docx's own exception types
+        # aren't part of its public API; any failure here means "this isn't
+        # a valid .docx", which is the one thing worth telling the user.
+        # (The `import docx` above is OUTSIDE this try -- a missing
+        # python-docx dependency must surface as ImportError, not get
+        # misreported as "not a valid .docx".)
+        raise CandidateImportError(
+            f"Could not read the uploaded file as a .docx document: {e}") from e
+    lines = [line for block in _iter_block_items(doc) for line in _block_text_lines(block)]
+    text = "\n".join(lines)
+    if not text:
+        raise CandidateImportError(
+            "No text could be extracted from the uploaded file -- it may be empty, "
+            "image-only, or not actually a .docx.")
+    return text
 
 
 def _parse_json_reply(reply: str) -> dict:
