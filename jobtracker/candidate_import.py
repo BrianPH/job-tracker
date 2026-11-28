@@ -184,11 +184,19 @@ def _require_list_of_dicts(data: dict, key: str) -> list:
     return value
 
 
-def _validate_shape(data: dict) -> None:
+def validate_shape(data: dict) -> None:
     """Raises CandidateImportError for anything that would either make a
     later bullet-id lookup ambiguous (duplicate ids -- the entire point of
     giving bullets ids) or crash/misrender at .docx render time (wrong
-    field types, a bullet with no usable text in either language)."""
+    field types, a bullet with no usable text in either language).
+
+    Public (not `_`-prefixed) because it has two callers with different
+    inputs: draft_candidate_from_text() below, on an LLM reply already
+    parsed from JSON, and webapp.py's /settings/candidate/save route, on
+    YAML the user hand-edited in the review textarea -- the same shape
+    checks must apply to both, since a user edit can introduce exactly
+    the same problems (a duplicate id, a bullet with no text) an LLM
+    reply can."""
     missing = [k for k in REQUIRED_TOP_LEVEL if k not in data]
     if missing:
         raise CandidateImportError(f"Import reply is missing required keys: {', '.join(missing)}")
@@ -202,31 +210,45 @@ def _validate_shape(data: dict) -> None:
 
     role_ids = []
     for i, role in enumerate(experience):
-        if not role.get("id"):
-            raise CandidateImportError(f"experience[{i}] is missing an id.")
-        role_ids.append(role["id"])
+        role_id = _require_string_id(role.get("id"), f"experience[{i}]")
+        role_ids.append(role_id)
 
         bullets = role.get("bullets") or []
         if not isinstance(bullets, list) or any(not isinstance(b, dict) for b in bullets):
             raise CandidateImportError(f"experience[{i}].bullets must be a list of objects.")
         bullet_ids = []
         for j, bullet in enumerate(bullets):
-            if not bullet.get("id"):
-                raise CandidateImportError(f"experience[{i}].bullets[{j}] is missing an id.")
+            bullet_id = _require_string_id(bullet.get("id"), f"experience[{i}].bullets[{j}]")
             if not (bullet.get("nl") or bullet.get("en")):
                 raise CandidateImportError(
-                    f"experience[{i}].bullets[{j}] (id={bullet['id']!r}) has no nl or en text.")
-            bullet_ids.append(bullet["id"])
+                    f"experience[{i}].bullets[{j}] (id={bullet_id!r}) has no nl or en text.")
+            bullet_ids.append(bullet_id)
         _check_no_duplicates(bullet_ids, f"experience[{i}].bullets")
 
     _check_no_duplicates(role_ids, "experience")
 
     edu_ids = []
     for i, edu in enumerate(education):
-        if not edu.get("id"):
-            raise CandidateImportError(f"education[{i}] is missing an id.")
-        edu_ids.append(edu["id"])
+        edu_ids.append(_require_string_id(edu.get("id"), f"education[{i}]"))
     _check_no_duplicates(edu_ids, "education")
+
+
+def _require_string_id(id_value, where: str) -> str:
+    """An id must be a string (the schema calls for a short lowercase
+    slug) -- enforced here, at the one place every id enters validation,
+    rather than left for `_check_no_duplicates`'s `in seen` to discover.
+    An unhashable id (a hand-edited YAML list or dict where a slug
+    belongs, e.g. `id: [oops]`) would otherwise raise a bare, uncaught
+    TypeError there instead of the CandidateImportError every OTHER shape
+    problem raises -- on the /settings/candidate/save route that TypeError
+    escapes as an unhandled 500 and loses the user's edit, exactly the
+    failure mode that route's own docstring promises can't happen."""
+    if not id_value:
+        raise CandidateImportError(f"{where} is missing an id.")
+    if not isinstance(id_value, str):
+        raise CandidateImportError(
+            f"{where}.id must be a string, got {type(id_value).__name__}: {id_value!r}.")
+    return id_value
 
 
 def _check_no_duplicates(ids: list, where: str) -> None:
@@ -245,7 +267,7 @@ def draft_candidate_from_text(cv_text: str, caller: Callable[[str, str], str]) -
     user = f"CV TEXT:\n{cv_text.strip()}\n\nConvert this to the JSON schema now."
     reply = caller(IMPORT_SYSTEM, user)
     data = _parse_json_reply(reply)
-    _validate_shape(data)
+    validate_shape(data)
     return data
 
 

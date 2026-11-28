@@ -34,9 +34,12 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from . import candidate_import
+from . import candidate_store
 from . import generation
 from . import generation_records
 from . import generator
+from . import scorer
 from . import tailor
 from .generation_schema import ground_tailor_result
 from .generator import OUTPUT_DIR
@@ -59,12 +62,40 @@ GENERATION = {}
 # "result"}) -- the review page (issue #12) reads/edits this; only Render clears it.
 DRAFTS = {}
 ADHOC_JOBS = {}  # job_id -> job dict, for jobs ingested from a URL/paste (not in the DB)
+# /settings/candidate: a parsed-but-not-yet-saved draft, same "ephemeral
+# in-memory state, cleared once saved" shape as DRAFTS above -- but a
+# single slot, not keyed by job_id, since there's one local user and one
+# profile. "yaml"/"text" is None when there's no pending (unsaved) draft,
+# in which case the settings page falls back to the saved store value.
+CANDIDATE_DRAFT = {"yaml": None, "error": ""}
+LETTER_DRAFT = {"text": None, "error": ""}
 _LOCK = threading.Lock()
 
 
 def _store():
     load_env()
     return make_store()[0]
+
+
+def _candidate_store():
+    load_env()
+    return candidate_store.make_candidate_store()
+
+
+def _candidate_profile_row() -> Optional[dict]:
+    """{} on an empty database (nothing uploaded yet -- a normal, confident
+    state), None on a store failure (e.g. DATABASE_URL set but Postgres
+    down) -- /settings/candidate must still render in either case (same
+    "don't break the page over this" reasoning as
+    generator._stored_candidate_data()), but the two cases are NOT the
+    same thing to show the user: an empty profile is a plain fact, while
+    "can't tell right now" should say so rather than presenting a blank
+    page as if it confidently meant nothing has ever been uploaded."""
+    try:
+        return _candidate_store().get() or {}
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("candidate_profile store unavailable")
+        return None
 
 
 def _record_store():
@@ -563,6 +594,187 @@ def save_settings(keywords: str = Form(""), excludes: str = Form(""),
         encoding="utf-8")
     _reschedule()
     return RedirectResponse("/settings?saved=1", status_code=303)
+
+
+# --- candidate profile upload (replaces config/candidate.yaml +            #
+# Solliciteren/Motivatie.docx as files on the Pi) -------------------------- #
+def _dump_candidate_yaml(candidate_data: Optional[dict]) -> str:
+    if not candidate_data:
+        return ""
+    return yaml.safe_dump(candidate_data, allow_unicode=True, sort_keys=False, width=100)
+
+
+@app.get("/settings/candidate", response_class=HTMLResponse)
+def candidate_settings(request: Request):
+    row = _candidate_profile_row()
+    store_unavailable = row is None
+    row = row or {}
+    candidate_yaml = (CANDIDATE_DRAFT["yaml"] if CANDIDATE_DRAFT["yaml"] is not None
+                      else _dump_candidate_yaml(row.get("candidate_data")))
+    style_example = (LETTER_DRAFT["text"] if LETTER_DRAFT["text"] is not None
+                     else row.get("style_example") or "")
+    return templates.TemplateResponse(request, "candidate.html", {
+        "candidate_yaml": candidate_yaml,
+        "style_example": style_example,
+        "candidate_error": CANDIDATE_DRAFT["error"],
+        "letter_error": LETTER_DRAFT["error"],
+        "store_unavailable": store_unavailable,
+        "saved": request.query_params.get("saved"),  # "resume" | "letter" | None
+    })
+
+
+@app.post("/settings/candidate/parse-resume")
+def candidate_parse_resume(resume_file: UploadFile = File(...)):
+    """Upload -> extract text -> draft via Claude -- NEVER saves. The
+    drafted YAML lands in CANDIDATE_DRAFT for review; only
+    /settings/candidate/save writes it to the store.
+
+    Deliberately a SYNC route, not async: the LLM call inside
+    draft_candidate_from_text() is blocking network I/O (an Ollama request
+    can run for minutes). An async route runs ON the event loop, so that
+    call would freeze every other request to this single-process app for
+    its entire duration -- confirmed against a live server: a concurrent
+    GET / took 3s instead of 10ms while an async version of this route was
+    mid-call. A sync `def` route lets FastAPI run it in its worker thread
+    pool instead, same as every other LLM-touching route in this file
+    (generate() goes further and backgrounds it, but that's for a
+    multi-minute two-call pipeline; one LLM call here doesn't warrant the
+    extra DRAFTS/polling machinery). `resume_file.file.read()` is the sync
+    equivalent of `await resume_file.read()`."""
+    load_env()
+    raw = resume_file.file.read()
+    try:
+        text = candidate_import.docx_bytes_to_text(raw)
+        caller = scorer.make_caller(json_format=False, temperature=0.2,
+                                    backend_env="GENERATOR_BACKEND")
+        if caller is None:
+            # make_caller() never checks reachability -- it returns None
+            # ONLY for GENERATOR_BACKEND=anthropic with no ANTHROPIC_API_KEY,
+            # or an unrecognised backend name. The default (ollama) always
+            # returns a caller; an unreachable Ollama fails inside
+            # draft_candidate_from_text() instead, caught by the broad
+            # except below.
+            raise candidate_import.CandidateImportError(
+                "No LLM backend configured -- set GENERATOR_BACKEND in .env "
+                "(and ANTHROPIC_API_KEY if it's 'anthropic').")
+        data = candidate_import.draft_candidate_from_text(text, caller)
+    except candidate_import.CandidateImportError as e:
+        CANDIDATE_DRAFT["error"] = str(e)
+        return RedirectResponse("/settings/candidate", status_code=303)
+    except Exception as e:  # noqa: BLE001 - any LLM/network failure (Ollama down,
+        # a 4xx/5xx from Anthropic, a truncated reply) must show inline,
+        # per the plan's "On any failure... show the error inline" --
+        # not escape as an unhandled 500.
+        logging.getLogger(__name__).exception("candidate CV draft failed")
+        CANDIDATE_DRAFT["error"] = f"Could not generate a draft: {e}"
+        return RedirectResponse("/settings/candidate", status_code=303)
+    CANDIDATE_DRAFT["yaml"] = _dump_candidate_yaml(data)
+    CANDIDATE_DRAFT["error"] = ""
+    return RedirectResponse("/settings/candidate", status_code=303)
+
+
+@app.post("/settings/candidate/save")
+def candidate_save(candidate_yaml: str = Form("")):
+    """Validates the review textarea's current YAML with the SAME shape
+    checks the LLM-drafted path goes through (candidate_import.validate_shape
+    -- duplicate ids, missing bullet text, etc.), so a hand-edit can't
+    introduce a problem the upload path would have caught. Only a
+    successfully validated+saved profile clears CANDIDATE_DRAFT; any OTHER
+    failure leaves the user's edited text in the textarea (not the
+    previously-saved value) so they don't lose their edit -- EXCEPT an
+    empty submission (see the guard below), which is handled separately
+    on purpose: echoing "" back would overwrite a genuine unsaved draft
+    sitting in CANDIDATE_DRAFT (e.g. the user just parsed a resume, then
+    accidentally select-all-deleted the textarea before clicking save) --
+    destroying the only in-memory copy of that parse, recoverable only by
+    re-uploading and re-running the LLM call."""
+    if not candidate_yaml.strip():
+        CANDIDATE_DRAFT["error"] = ("The profile cannot be empty -- upload a CV first, "
+                                    "or edit the YAML instead of clearing it.")
+        return RedirectResponse("/settings/candidate", status_code=303)
+    try:
+        data = yaml.safe_load(candidate_yaml)
+        if not isinstance(data, dict):
+            raise candidate_import.CandidateImportError(
+                "The profile must be a YAML mapping (an object), not a list or scalar.")
+        candidate_import.validate_shape(data)
+        # YAML's type domain is wider than JSON's (dates, sets, binary, ...)
+        # -- validate_shape accepts a bare date like 2020-01-15 (it only
+        # checks ids/structure, not every field's type), but the store
+        # can't serialize one. Caught HERE, before touching the store, so
+        # the message names the actual problem (an unquoted value parsed
+        # as something other than text) instead of blaming "the database"
+        # for what's really a content issue.
+        json.dumps(data)
+    except yaml.YAMLError as e:
+        CANDIDATE_DRAFT["yaml"] = candidate_yaml
+        CANDIDATE_DRAFT["error"] = f"Could not parse as YAML: {e}"
+        return RedirectResponse("/settings/candidate", status_code=303)
+    except candidate_import.CandidateImportError as e:
+        CANDIDATE_DRAFT["yaml"] = candidate_yaml
+        CANDIDATE_DRAFT["error"] = str(e)
+        return RedirectResponse("/settings/candidate", status_code=303)
+    except TypeError as e:
+        CANDIDATE_DRAFT["yaml"] = candidate_yaml
+        CANDIDATE_DRAFT["error"] = (
+            f"The profile contains a value that isn't valid here ({e}) -- "
+            'quote any date-like values (e.g. "2020-01-15") so they stay text.')
+        return RedirectResponse("/settings/candidate", status_code=303)
+    try:
+        _candidate_store().save_candidate_data(data)
+    except Exception as e:  # noqa: BLE001
+        CANDIDATE_DRAFT["yaml"] = candidate_yaml
+        CANDIDATE_DRAFT["error"] = f"Could not save: {e}"
+        return RedirectResponse("/settings/candidate", status_code=303)
+    CANDIDATE_DRAFT["yaml"] = None
+    CANDIDATE_DRAFT["error"] = ""
+    return RedirectResponse("/settings/candidate?saved=resume", status_code=303)
+
+
+@app.post("/settings/candidate/parse-letter")
+def candidate_parse_letter(letter_file: UploadFile = File(...)):
+    """Upload -> extract text only -- no LLM call, since the style example
+    is used verbatim as a style guide, never parsed into structured data.
+    Sync for the same reason as candidate_parse_resume (consistency; this
+    route's own work is cheap, but there's no reason for it to be the odd
+    one out)."""
+    raw = letter_file.file.read()
+    try:
+        text = candidate_import.docx_bytes_to_text(raw)
+    except candidate_import.CandidateImportError as e:
+        LETTER_DRAFT["error"] = str(e)
+        return RedirectResponse("/settings/candidate", status_code=303)
+    LETTER_DRAFT["text"] = text
+    LETTER_DRAFT["error"] = ""
+    return RedirectResponse("/settings/candidate", status_code=303)
+
+
+@app.post("/settings/candidate/save-letter")
+def candidate_save_letter(style_example: str = Form("")):
+    # This store is the ONLY copy once Solliciteren/Motivatie.docx's bind
+    # mount is gone (the whole point of this feature) -- an empty/blank
+    # submission must be rejected, not silently overwrite a real saved
+    # example with nothing recoverable. Deliberately does NOT write
+    # LETTER_DRAFT["text"] = style_example here (unlike every other
+    # failure branch in this file) -- doing so would overwrite a genuine
+    # unsaved draft (e.g. a letter just parsed, not yet saved) with "",
+    # destroying the only in-memory copy; leaving the slot untouched means
+    # a real pending draft survives, and if there was none, the page falls
+    # back to showing the last SAVED value instead -- never a blank slate
+    # that could itself get saved-over-nothing on a repeat click.
+    if not style_example.strip():
+        LETTER_DRAFT["error"] = ("The style example cannot be empty -- upload a letter "
+                                 "first, or leave the previously saved one in place.")
+        return RedirectResponse("/settings/candidate", status_code=303)
+    try:
+        _candidate_store().save_style_example(style_example)
+    except Exception as e:  # noqa: BLE001
+        LETTER_DRAFT["text"] = style_example
+        LETTER_DRAFT["error"] = f"Could not save: {e}"
+        return RedirectResponse("/settings/candidate", status_code=303)
+    LETTER_DRAFT["text"] = None
+    LETTER_DRAFT["error"] = ""
+    return RedirectResponse("/settings/candidate?saved=letter", status_code=303)
 
 
 # --- generation cost overview (issue #13) ---------------------------------------- #

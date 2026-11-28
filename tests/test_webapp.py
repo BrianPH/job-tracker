@@ -1,4 +1,6 @@
 """Webapp tests with FastAPI TestClient against a temp JSON store (no network)."""
+import datetime
+import io
 import json
 import os
 import tempfile
@@ -6,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import docx
+import requests
+import yaml
 
 
 def _seed_store(path: Path):
@@ -76,6 +80,12 @@ def main():
     from jobtracker.candidate_store import LocalJSONCandidateProfileStore
     _empty_candidate_store = LocalJSONCandidateProfileStore(str(tmp / "candidate_profile.json"))
     generator._get_candidate_store = lambda: _empty_candidate_store
+    # /settings/candidate (webapp.py) has its OWN store seam, separate from
+    # generator.py's -- same tmp-backed store, so a test that saves a
+    # profile through the web route and a later real generation call both
+    # see consistent (if not asserted-on) state, and neither touches the
+    # real data/candidate_profile.json.
+    webapp._candidate_store = lambda: _empty_candidate_store
 
     class _FakeRecordStore:
         """issue #13: generate/regenerate now pass a record_store through
@@ -584,6 +594,251 @@ def main():
             assert r.status_code == 200
             assert "niet bereiken" in r.text  # degrades to a message, not a 500
             print("PASS a dead generation_records backend degrades /costs instead of 500ing")
+
+    # --- /settings/candidate: candidate profile upload ------------------- #
+    def _build_test_docx_bytes(paragraphs):
+        doc = docx.Document()
+        for text in paragraphs:
+            doc.add_paragraph(text)
+        buf = io.BytesIO()
+        doc.save(buf)
+        return buf.getvalue()
+
+    DOCX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+    r = client.get("/settings/candidate")
+    assert r.status_code == 200
+    assert "Nog geen profiel opgeslagen" in r.text
+    print("PASS /settings/candidate renders on an empty database")
+
+    with patch.object(webapp, "_candidate_store", side_effect=RuntimeError("DB down")):
+        r = client.get("/settings/candidate")
+        assert r.status_code == 200
+        assert "onbereikbaar" in r.text  # distinct from "nothing uploaded yet"
+        print("PASS /settings/candidate degrades to a message instead of 500ing when the store is down")
+
+    CANDIDATE_FIXTURE_REPLY = json.dumps({
+        "personal": {"name": "Jamie Upload", "address": "", "email": "jamie@example.com", "phone": ""},
+        "experience": [{
+            "id": "uploadco", "title": "Developer", "title_en": "Developer",
+            "company": "UploadCo", "period": "2020 - heden", "period_en": "2020 - present",
+            "bullets": [{"id": "uploadco-bullet", "tags": [], "nl": "Deed dingen.", "en": "Did things."}],
+        }],
+        "education": [], "skills": [], "languages": [], "highlights": [],
+    })
+    resume_bytes = _build_test_docx_bytes(["Jamie Upload", "Developer, UploadCo"])
+
+    # parse-resume failure (no backend) must set an error -- proven BEFORE the
+    # success case below, so that case's "error cleared" assertion can fail.
+    with patch.object(webapp.scorer, "make_caller", lambda **kwargs: None):
+        r = client.post("/settings/candidate/parse-resume",
+                        files={"resume_file": ("cv.docx", resume_bytes, DOCX_CONTENT_TYPE)},
+                        follow_redirects=False)
+        assert r.status_code == 303
+    assert webapp.CANDIDATE_DRAFT["error"]  # confirmed set, not just "truthy by default"
+    r = client.get("/settings/candidate")
+    assert "No LLM backend configured" in r.text
+    print("PASS parse-resume surfaces a clear error when no LLM backend is configured")
+
+    with patch.object(webapp.scorer, "make_caller",
+                      lambda **kwargs: (lambda s, u: CANDIDATE_FIXTURE_REPLY)):
+        r = client.post("/settings/candidate/parse-resume",
+                        files={"resume_file": ("cv.docx", resume_bytes, DOCX_CONTENT_TYPE)},
+                        follow_redirects=False)
+        assert r.status_code == 303
+    # the stale error from the no-backend attempt above must be gone, not
+    # just absent because this assertion happens to run first
+    assert webapp.CANDIDATE_DRAFT["error"] == ""
+    assert "uploadco" in webapp.CANDIDATE_DRAFT["yaml"]
+    r = client.get("/settings/candidate")
+    assert "Jamie Upload" in r.text and "uploadco" in r.text
+    print("PASS a successful parse-resume clears a stale error from a previous failed attempt")
+
+    assert _empty_candidate_store.get() is None  # not saved yet
+    draft_yaml = webapp.CANDIDATE_DRAFT["yaml"]
+    r = client.post("/settings/candidate/save", data={"candidate_yaml": draft_yaml},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    saved = _empty_candidate_store.get()
+    assert saved["candidate_data"]["personal"]["name"] == "Jamie Upload"
+    assert webapp.CANDIDATE_DRAFT["yaml"] is None
+    print("PASS save writes the reviewed YAML to the candidate store")
+
+    r = client.get("/settings/candidate?saved=resume")
+    assert "Profiel opgeslagen." in r.text
+    assert "Jamie Upload" in r.text  # now reflects the SAVED value, draft cleared
+    print("PASS /settings/candidate reflects the saved profile after the draft is cleared")
+
+    r = client.post("/settings/candidate/parse-resume",
+                    files={"resume_file": ("cv.docx", b"not a docx at all", "application/octet-stream")},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    r = client.get("/settings/candidate")
+    assert "Could not read" in r.text
+    print("PASS parse-resume surfaces a clear error for a non-docx upload")
+
+    # save: an unreachable LLM/network failure (not CandidateImportError) must
+    # not escape as a 500 -- draft_candidate_from_text itself isn't reached
+    # here, so simulate the failure one level up, inside docx_bytes_to_text's
+    # caller chain -- representative of the single most likely real failure
+    # on this deployment (Ollama not running), not just "any Exception".
+    def _connection_refused(s, u):
+        raise requests.exceptions.ConnectionError("Connection refused")
+
+    with patch.object(webapp.scorer, "make_caller", lambda **kwargs: _connection_refused):
+        r = client.post("/settings/candidate/parse-resume",
+                        files={"resume_file": ("cv.docx", resume_bytes, DOCX_CONTENT_TYPE)},
+                        follow_redirects=False)
+        assert r.status_code == 303
+    r = client.get("/settings/candidate")
+    assert "Could not generate a draft" in r.text
+    print("PASS parse-resume surfaces a non-CandidateImportError failure (Ollama down) inline instead of 500ing")
+
+    before = _empty_candidate_store.get()["candidate_data"]
+    invalid_yaml_edit = "not: valid: yaml: :"
+    r = client.post("/settings/candidate/save", data={"candidate_yaml": invalid_yaml_edit},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    # the user's actual (invalid) edit is what's in the draft now -- not
+    # silently reverted to the last good save (that's what makes this
+    # assertion resistant to deleting the CANDIDATE_DRAFT["yaml"]=... line
+    # on the failure path, unlike only checking the store is unchanged)
+    assert webapp.CANDIDATE_DRAFT["yaml"] == invalid_yaml_edit
+    r = client.get("/settings/candidate")
+    assert "Could not parse as YAML" in r.text
+    assert invalid_yaml_edit in r.text
+    assert "Jamie Upload" not in r.text  # NOT showing the old saved value
+    assert _empty_candidate_store.get()["candidate_data"] == before
+    print("PASS save rejects invalid YAML, preserves the user's edit, and leaves the saved profile untouched")
+
+    bad_yaml = yaml.safe_dump({"personal": {}, "experience": [], "education": [],
+                              "skills": [], "languages": []})
+    r = client.post("/settings/candidate/save", data={"candidate_yaml": bad_yaml},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.CANDIDATE_DRAFT["yaml"] == bad_yaml
+    r = client.get("/settings/candidate")
+    assert "personal.name" in r.text
+    assert "Jamie Upload" not in r.text
+    assert _empty_candidate_store.get()["candidate_data"] == before
+    print("PASS save rejects a shape-invalid profile, preserves the user's edit, and leaves the saved profile untouched")
+
+    unquoted_date_yaml = yaml.safe_dump({
+        "personal": {"name": "Jamie Upload"},
+        "experience": [{"id": "r1", "period": datetime.date(2020, 1, 15), "bullets": []}],
+        "education": [], "skills": [], "languages": [],
+    })
+    r = client.post("/settings/candidate/save", data={"candidate_yaml": unquoted_date_yaml},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    # Checked server-side (unescaped), not via r.text -- Jinja2 autoescaping
+    # turns the apostrophe in "isn't" into &#39; in the rendered HTML, so a
+    # raw substring check on r.text for "isn't" can never match even though
+    # the page is correct and a browser renders it fine.
+    assert "isn't valid here" in webapp.CANDIDATE_DRAFT["error"]
+    assert "date" in webapp.CANDIDATE_DRAFT["error"]
+    r = client.get("/settings/candidate")
+    assert "valid here" in r.text and "date" in r.text  # apostrophe-free substring, safe against escaping
+    assert _empty_candidate_store.get()["candidate_data"] == before
+    print("PASS save gives a clear error for an unquoted date (parsed as a date, not text), not a bare TypeError")
+
+    unhashable_id_yaml = yaml.safe_dump({
+        "personal": {"name": "Jamie Upload"},
+        "experience": [{"id": ["oops"], "bullets": []}],
+        "education": [], "skills": [], "languages": [],
+    })
+    r = client.post("/settings/candidate/save", data={"candidate_yaml": unhashable_id_yaml},
+                    follow_redirects=False)
+    assert r.status_code == 303  # NOT a 500 -- the id-must-be-a-string guard catches this
+    r = client.get("/settings/candidate")
+    assert "must be a string" in r.text
+    assert _empty_candidate_store.get()["candidate_data"] == before
+    print("PASS save rejects a non-string (unhashable) id instead of crashing with a raw TypeError")
+
+    # Regression guard: an EMPTY submission must NOT wipe a genuine unsaved
+    # draft sitting in CANDIDATE_DRAFT (e.g. the user just parsed a resume,
+    # then accidentally cleared the textarea before clicking save) -- unlike
+    # every OTHER failure above, which correctly echoes back the user's
+    # actual (non-empty) edit.
+    with patch.object(webapp.scorer, "make_caller",
+                      lambda **kwargs: (lambda s, u: CANDIDATE_FIXTURE_REPLY)):
+        r = client.post("/settings/candidate/parse-resume",
+                        files={"resume_file": ("cv.docx", resume_bytes, DOCX_CONTENT_TYPE)},
+                        follow_redirects=False)
+        assert r.status_code == 303
+    pending_draft = webapp.CANDIDATE_DRAFT["yaml"]
+    assert pending_draft  # a real unsaved draft is sitting here
+    r = client.post("/settings/candidate/save", data={"candidate_yaml": ""}, follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.CANDIDATE_DRAFT["error"]
+    assert webapp.CANDIDATE_DRAFT["yaml"] == pending_draft  # NOT overwritten with ""
+    r = client.get("/settings/candidate")
+    assert "cannot be empty" in r.text
+    assert "uploadco" in r.text  # the pending draft, not a blank textarea
+    assert _empty_candidate_store.get()["candidate_data"] == before  # store still untouched
+    print("PASS save rejects an empty submission WITHOUT destroying a pending unsaved draft")
+
+    # re-save the good draft so the remaining tests have a known-good saved
+    # profile again (none of the failures above ever touched the store).
+    r = client.post("/settings/candidate/save", data={"candidate_yaml": draft_yaml}, follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.CANDIDATE_DRAFT["error"] == ""  # the prior failures' stale error is gone
+
+    letter_bytes = _build_test_docx_bytes(["Geachte heer/mevrouw,", "Dit is mijn motivatie."])
+    r = client.post("/settings/candidate/parse-letter",
+                    files={"letter_file": ("x.docx", b"not a docx either", "application/octet-stream")},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.LETTER_DRAFT["error"]
+    r = client.post("/settings/candidate/parse-letter",
+                    files={"letter_file": ("brief.docx", letter_bytes, DOCX_CONTENT_TYPE)},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.LETTER_DRAFT["error"] == ""  # cleared by the successful parse above
+    assert "Dit is mijn motivatie." in webapp.LETTER_DRAFT["text"]
+    r = client.get("/settings/candidate")
+    assert "Dit is mijn motivatie." in r.text
+    print("PASS a successful parse-letter clears a stale error and drafts the extracted text")
+
+    letter_draft_text = webapp.LETTER_DRAFT["text"]
+    r = client.post("/settings/candidate/save-letter", data={"style_example": ""}, follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.LETTER_DRAFT["error"]
+    assert webapp.LETTER_DRAFT["text"] == letter_draft_text  # the unsaved draft is NOT wiped by the empty submit
+    r = client.get("/settings/candidate")
+    assert "cannot be empty" in r.text
+    assert "Dit is mijn motivatie." in r.text  # the pending draft, not a blank textarea
+    assert _empty_candidate_store.get().get("style_example") in (None, "")  # store never touched
+    print("PASS save-letter rejects an empty submission WITHOUT destroying a pending unsaved draft")
+
+    # Save it for real now. Deliberately re-read LETTER_DRAFT["text"] here
+    # rather than reusing letter_draft_text from above: this is what makes
+    # "save-letter success clears a stale error" a REAL assertion below --
+    # LETTER_DRAFT["error"] is non-empty going in (from the empty-submit
+    # rejection just above), and nothing else has cleared it since.
+    assert webapp.LETTER_DRAFT["error"]  # confirmed still set, going into the successful save
+    r = client.post("/settings/candidate/save-letter",
+                    data={"style_example": webapp.LETTER_DRAFT["text"]}, follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.LETTER_DRAFT["text"] is None
+    assert webapp.LETTER_DRAFT["error"] == ""  # the stale error from the empty-submit rejection is gone
+    saved = _empty_candidate_store.get()
+    assert "Dit is mijn motivatie." in saved["style_example"]
+    print("PASS save-letter writes the reviewed text, clears the draft, and clears a stale error")
+
+    # save-letter must now reject empty even with a real saved example in
+    # place, and must not touch it -- this is the asymmetric-with-resume
+    # case: the resume side already rejects a non-mapping/empty submission.
+    # LETTER_DRAFT["text"] is None at this point (just cleared above), so
+    # the rejection correctly leaves it at None, not the empty submission.
+    r = client.post("/settings/candidate/save-letter", data={"style_example": "   "},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert webapp.LETTER_DRAFT["text"] is None  # still untouched, not overwritten with "   "
+    r = client.get("/settings/candidate")
+    assert "cannot be empty" in r.text
+    assert _empty_candidate_store.get()["style_example"] == saved["style_example"]  # untouched
+    print("PASS save-letter rejects a whitespace-only submission without clobbering the saved example")
 
     print("\nAll webapp tests passed.")
 
