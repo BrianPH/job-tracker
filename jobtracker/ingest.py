@@ -63,7 +63,7 @@ import os
 import re
 import socket
 from typing import Callable, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 import trafilatura
@@ -514,6 +514,38 @@ def _title_and_company_from_html(raw_html: str, extracted_text: str, url: str) -
     return _clean_title(title, company), company
 
 
+# Query parameters that carry no identity for the vacancy itself -- only
+# click-tracking/campaign metadata appended by whatever link the user
+# followed to reach the page. Stripped so the SAME vacancy visited twice
+# via two differently-tagged links (e.g. a job board's own link vs. a
+# LinkedIn share) still maps to one job_id/lookup result, not two.
+_TRACKING_PARAM_PREFIXES = ("utm_",)
+_TRACKING_PARAMS = {"gclid", "fbclid", "msclkid", "mc_cid", "mc_eid", "igshid", "ref", "referrer"}
+
+
+def normalize_url(url: str) -> str:
+    """Canonical form of a vacancy URL for dedup (job_id) and lookup
+    (/api/v1/jobs/lookup) purposes: lowercased scheme + host (hosts are
+    case-insensitive by spec; the path/query are left as-is otherwise --
+    some servers DO treat path case as significant, see snapshots.py's
+    snapshot_id for the same reasoning), no fragment, and no tracking
+    query parameters. Returns "" unchanged for an empty/unparseable url --
+    callers already treat that as "no URL" (see _job_from_text's
+    "pasted-text" fallback)."""
+    url = (url or "").strip()
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+           if not k.lower().startswith(_TRACKING_PARAM_PREFIXES)
+           and k.lower() not in _TRACKING_PARAMS]
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path,
+                       urlencode(kept), ""))
+
+
 def _job_from_text(url: str, title: str, company: str, description: str, source: str) -> Job:
     return Job(
         title=title,
@@ -521,7 +553,7 @@ def _job_from_text(url: str, title: str, company: str, description: str, source:
         source=source,
         url=url,
         description=description,
-        job_id=Job.make_id("ingest", url),
+        job_id=Job.make_id("ingest", normalize_url(url)),
     )
 
 

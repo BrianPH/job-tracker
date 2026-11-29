@@ -20,6 +20,7 @@ from jobtracker.ingest import (
     detect_platform,
     ingest_captured,
     ingest_url,
+    normalize_url,
 )
 from jobtracker.snapshots import LocalJSONSnapshotStore, snapshot_id
 
@@ -482,6 +483,38 @@ def test_ingest_captured_requires_a_url():
     print("PASS test_ingest_captured_requires_a_url")
 
 
+def test_normalize_url_strips_tracking_params_and_fragment():
+    url = "https://Example.com/Careers/1?utm_source=linkedin&gclid=abc&ref=xyz&id=42#apply"
+    assert normalize_url(url) == "https://example.com/Careers/1?id=42"
+    print("PASS test_normalize_url_strips_tracking_params_and_fragment")
+
+
+def test_normalize_url_is_idempotent_on_an_already_clean_url():
+    url = "https://example.com/careers/1?id=42"
+    assert normalize_url(url) == url
+    print("PASS test_normalize_url_is_idempotent_on_an_already_clean_url")
+
+
+def test_normalize_url_empty_is_unchanged():
+    assert normalize_url("") == ""
+    print("PASS test_normalize_url_empty_is_unchanged")
+
+
+def test_ingest_captured_job_id_is_stable_across_tracking_params():
+    # The same vacancy, visited via two differently-tagged links, must
+    # resolve to the SAME job_id -- otherwise /api/v1/jobs/lookup and the
+    # job store's own dedup would silently create a duplicate row per link.
+    html = (FIXTURES / "generic_vacancy.html").read_text(encoding="utf-8")
+    job_a = ingest_captured("https://example-institute.org/careers/research-software-engineer"
+                            "?utm_source=linkedin",
+                            html=html, snapshot_store=FakeSnapshotStore())
+    job_b = ingest_captured("https://example-institute.org/careers/research-software-engineer"
+                            "?utm_source=twitter&gclid=xyz",
+                            html=html, snapshot_store=FakeSnapshotStore())
+    assert job_a["job_id"] == job_b["job_id"]
+    print("PASS test_ingest_captured_job_id_is_stable_across_tracking_params")
+
+
 def test_ingest_captured_with_no_html_falls_back_to_domain_company():
     url = "https://werkenbij.acme.com/vacancy/1"
     inner_text = ("Senior Developer at Acme. "
@@ -846,6 +879,10 @@ if __name__ == "__main__":
     test_ingest_captured_strips_script_and_style_before_storing()
     test_ingest_captured_thin_content_raises_and_still_saves_snapshot()
     test_ingest_captured_requires_a_url()
+    test_normalize_url_strips_tracking_params_and_fragment()
+    test_normalize_url_is_idempotent_on_an_already_clean_url()
+    test_normalize_url_empty_is_unchanged()
+    test_ingest_captured_job_id_is_stable_across_tracking_params()
     test_ingest_captured_with_no_html_falls_back_to_domain_company()
     test_ingest_generic_page_www_prefix_no_sitename_uses_domain_fallback()
     test_ingest_generic_page_with_real_sitename_is_kept()
