@@ -18,6 +18,7 @@ from jobtracker.ingest import (
     _company_from_domain,
     _strip_company_boilerplate,
     detect_platform,
+    ingest_captured,
     ingest_url,
 )
 from jobtracker.snapshots import LocalJSONSnapshotStore, snapshot_id
@@ -380,6 +381,119 @@ def test_ingest_pasted_text_without_url_has_no_company():
 
 
 # --------------------------------------------------------------------------- #
+# ingest_captured(): browser extension, no fetch at all (job-tracker browser  #
+# extension plan, E0)                                                        #
+# --------------------------------------------------------------------------- #
+def test_ingest_captured_extracts_from_html_with_no_network_call():
+    url = "https://example-institute.org/careers/research-software-engineer"
+    html = (FIXTURES / "generic_vacancy.html").read_text(encoding="utf-8")
+    store, calls = FakeSnapshotStore(), []
+    with patch("jobtracker.ingest.requests.get", _fake_get({}, calls)):
+        job = ingest_captured(url, html=html, snapshot_store=store)
+    assert calls == []  # never fetches -- the extension already rendered the page
+    assert job["source"] == "Extension"
+    assert job["title"] == "Research Software Engineer"
+    assert job["company"] == "Example Institute"
+    assert "genomic" in job["description"].lower()
+    assert store.saved[0]["platform"] == "extension"
+    assert store.saved[0]["raw_source"] == html
+    print("PASS test_ingest_captured_extracts_from_html_with_no_network_call")
+
+
+def test_ingest_captured_prefers_captured_document_title_over_html_title():
+    # document.title (captured live, post client-render) is preferred over
+    # whatever's in the <title> tag of the captured outerHTML -- cleaned
+    # the same way as any other title (pipe-tail stripped unconditionally).
+    url = "https://example-institute.org/careers/research-software-engineer"
+    html = (FIXTURES / "generic_vacancy.html").read_text(encoding="utf-8")
+    store = FakeSnapshotStore()
+    job = ingest_captured(url, title="Lead Research Engineer | Example Institute Careers",
+                          html=html, snapshot_store=store)
+    assert job["title"] == "Lead Research Engineer"
+    print("PASS test_ingest_captured_prefers_captured_document_title_over_html_title")
+
+
+def test_ingest_captured_selection_takes_precedence_over_html_and_text():
+    url = "https://example-institute.org/careers/research-software-engineer"
+    html = (FIXTURES / "generic_vacancy.html").read_text(encoding="utf-8")
+    selection = ("Selected vacancy text, different from the page body. "
+                + ("Specific requirements the user highlighted by hand. " * 6).strip())
+    store = FakeSnapshotStore()
+    job = ingest_captured(url, html=html, text="irrelevant innerText dump",
+                          selection=selection, snapshot_store=store)
+    assert job["description"] == selection
+    assert store.saved[0]["extracted_text"] == selection
+    print("PASS test_ingest_captured_selection_takes_precedence_over_html_and_text")
+
+
+def test_ingest_captured_falls_back_to_innertext_for_a_client_rendered_page():
+    # The whole point of ingest_captured(): a page whose static HTML (or,
+    # here, whose trafilatura extraction) yields nothing useful -- the exact
+    # shape ingest_url() can only raise ThinContentError on -- still works
+    # when the extension's captured innerText (post-JS-render) has the text.
+    url = "https://spa-example.com/careers/1"
+    html = "<html><body><div id='app'></div></body></html>"
+    inner_text = ("Senior Platform Engineer at SpaExample. "
+                 + ("Responsibilities rendered client-side by React. " * 6).strip())
+    store = FakeSnapshotStore()
+    job = ingest_captured(url, title="SpaExample Careers", html=html, text=inner_text,
+                          snapshot_store=store)
+    assert job["description"] == inner_text
+    assert job["source"] == "Extension"
+    assert store.saved[0]["platform"] == "extension"
+    print("PASS test_ingest_captured_falls_back_to_innertext_for_a_client_rendered_page")
+
+
+def test_ingest_captured_strips_script_and_style_before_storing():
+    url = "https://example.com/vacancy/1"
+    body_text = ("Senior Developer at Acme. "
+                + ("Relevant responsibilities and requirements. " * 10).strip())
+    html = (f"<html><head><style>.x{{color:red}}</style></head>"
+           f"<body><script>evil()</script><p>{body_text}</p></body></html>")
+    store = FakeSnapshotStore()
+    ingest_captured(url, html=html, snapshot_store=store)
+    assert "<script>" not in store.saved[0]["raw_source"]
+    assert "<style>" not in store.saved[0]["raw_source"]
+    assert "evil()" not in store.saved[0]["raw_source"]
+    print("PASS test_ingest_captured_strips_script_and_style_before_storing")
+
+
+def test_ingest_captured_thin_content_raises_and_still_saves_snapshot():
+    url = "https://spa-example.com/careers/2"
+    html = "<html><body><div id='app'></div></body></html>"
+    store = FakeSnapshotStore()
+    try:
+        ingest_captured(url, html=html, text="Too short.", snapshot_store=store)
+    except ThinContentError as e:
+        assert e.url == url
+    else:
+        raise AssertionError("expected ThinContentError")
+    assert store.saved[0]["platform"] == "extension-thin"
+    print("PASS test_ingest_captured_thin_content_raises_and_still_saves_snapshot")
+
+
+def test_ingest_captured_requires_a_url():
+    try:
+        ingest_captured("", html="<html></html>", snapshot_store=FakeSnapshotStore())
+    except IngestInputError:
+        pass
+    else:
+        raise AssertionError("expected IngestInputError")
+    print("PASS test_ingest_captured_requires_a_url")
+
+
+def test_ingest_captured_with_no_html_falls_back_to_domain_company():
+    url = "https://werkenbij.acme.com/vacancy/1"
+    inner_text = ("Senior Developer at Acme. "
+                 + ("Full vacancy text from innerText only. " * 6).strip())
+    store = FakeSnapshotStore()
+    job = ingest_captured(url, text=inner_text, snapshot_store=store)
+    assert job["company"] == "Acme"
+    assert job["description"] == inner_text
+    print("PASS test_ingest_captured_with_no_html_falls_back_to_domain_company")
+
+
+# --------------------------------------------------------------------------- #
 # Finding B: trafilatura's sitename falls back to a bare-domain form (and     #
 # strips a leading "www."), which must not be mistaken for a real signal.     #
 # --------------------------------------------------------------------------- #
@@ -725,6 +839,14 @@ if __name__ == "__main__":
     test_ingest_requires_url_or_paste()
     test_ingest_pasted_text_fills_company_and_title_from_url()
     test_ingest_pasted_text_without_url_has_no_company()
+    test_ingest_captured_extracts_from_html_with_no_network_call()
+    test_ingest_captured_prefers_captured_document_title_over_html_title()
+    test_ingest_captured_selection_takes_precedence_over_html_and_text()
+    test_ingest_captured_falls_back_to_innertext_for_a_client_rendered_page()
+    test_ingest_captured_strips_script_and_style_before_storing()
+    test_ingest_captured_thin_content_raises_and_still_saves_snapshot()
+    test_ingest_captured_requires_a_url()
+    test_ingest_captured_with_no_html_falls_back_to_domain_company()
     test_ingest_generic_page_www_prefix_no_sitename_uses_domain_fallback()
     test_ingest_generic_page_with_real_sitename_is_kept()
     test_thin_snapshot_survives_later_paste_save()

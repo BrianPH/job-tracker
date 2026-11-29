@@ -22,6 +22,14 @@ URL, so the text survives the posting going offline — including a thin-content
 failure, which still saves the raw HTML that was too short to extract from,
 in case a human wants to look at it later.
 
+ingest_captured(), near the bottom of this file, is a second, separate entry
+point for the planned browser extension (see
+/workspace/plans/job-tracker-browser-extension.md). It never fetches
+anything itself: the browser has already rendered the page, so the caller
+(the new /api/v1/ingest route) hands it the captured URL/title/HTML/
+innerText/selection directly. Reuses the same title/company detection and
+snapshot-saving as the generic path above, tagged platform="extension".
+
 issue #19 (SSRF hardening): fetch_generic/fetch_with_playwright take a URL
 whose HOST is attacker-controlled (the form accepts any URL), so both are
 hardened via safe_fetch/_validate_fetch_url below -- restricted to
@@ -565,4 +573,71 @@ def ingest_url(url: str, paste_text: Optional[str] = None, snapshot_store=None) 
     job = _job_from_text(url, title, company, extracted, "Ingested")
     store.save(url, job_id=job.job_id, platform="html",
               raw_source=raw_html, extracted_text=extracted)
+    return job.to_record()
+
+
+# --------------------------------------------------------------------------- #
+# Browser extension: ingest from already-captured content, no fetch at all   #
+# --------------------------------------------------------------------------- #
+_SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style)\b[^>]*>.*?</\1>")
+
+
+def _strip_script_and_style(html: str) -> str:
+    """Drops <script>/<style> elements (and their contents) from captured
+    HTML before it's stored or run through trafilatura -- these never
+    contribute vacancy text and routinely carry the largest share of a
+    modern page's bytes (bundled JS), so stripping them here keeps
+    vacancy_snapshots rows small regardless of what size cap the /api/v1
+    route enforces on the way in."""
+    return _SCRIPT_STYLE_RE.sub("", html or "")
+
+
+def ingest_captured(url: str, title: str = "", html: str = "", text: str = "",
+                    selection: str = "", snapshot_store=None) -> dict:
+    """Ingest a vacancy the browser extension already captured from the
+    active tab -- unlike ingest_url(), this never fetches anything itself
+    (the browser already rendered the page, including client-rendered
+    SPAs that defeat ingest_url()'s generic fetch+trafilatura path).
+
+    Vacancy text preference, matching the extension's capture priority
+    (most to least deliberate): `selection` (the user explicitly selected
+    the vacancy text, e.g. to work around an iframe-embedded ATS widget)
+    -> trafilatura run over the captured `html` -> `text` (the tab's
+    `document.body.innerText`, which already skips hidden elements) as
+    the last resort. Raises ThinContentError, same as ingest_url(), when
+    none of the three yields enough text -- the caller (the /api/v1/ingest
+    route) surfaces that as "select the vacancy text and try again"
+    rather than failing silently.
+
+    Title/company detection reuses _title_and_company_from_html -- the
+    SAME metadata-based logic ingest_url()'s generic path uses -- run
+    over the captured html; the captured `title` (document.title, already
+    reflecting any client-side render) is preferred over what that
+    extracts when both are available, since document.title can be more
+    accurate than a static <title> tag for a client-rendered page."""
+    url = (url or "").strip()
+    if not url:
+        raise IngestInputError("A vacancy URL is required.")
+    html = _strip_script_and_style(html or "")
+    store = snapshot_store if snapshot_store is not None else make_snapshot_store()
+
+    trafilatura_text = trafilatura.extract(html, url=url) if html else ""
+    description = (selection or "").strip() or trafilatura_text or (text or "").strip()
+
+    if html:
+        detected_title, company = _title_and_company_from_html(html, description, url)
+    else:
+        detected_title, company = "", _company_from_domain(url)
+
+    title = (title or "").strip()
+    final_title = _clean_title(title, company) if title else detected_title
+
+    if len(description) < MIN_EXTRACTED_CHARS:
+        store.save(url, job_id="", platform="extension-thin",
+                  raw_source=html, extracted_text=description)
+        raise ThinContentError(url, html)
+
+    job = _job_from_text(url, final_title or "Vacancy", company, description, "Extension")
+    store.save(url, job_id=job.job_id, platform="extension",
+              raw_source=html, extracted_text=description)
     return job.to_record()
