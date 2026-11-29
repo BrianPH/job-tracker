@@ -63,8 +63,16 @@ nano .env                                            # set POSTGRES_PASSWORD
 
 mkdir -p config
 # copy your real config from your PC, e.g. from Windows PowerShell:
-#   scp config\companies.yaml config\profile.yaml config\candidate.yaml pi@<pi-ip>:~/actions-runner/_work/job-tracker/job-tracker/config/
+#   scp config\companies.yaml config\profile.yaml pi@<pi-ip>:~/actions-runner/_work/job-tracker/job-tracker/config/
 ```
+
+`config/candidate.yaml` (the candidate's CV facts) is no longer required here:
+upload your CV through the web UI's **Profiel** page (`/settings/candidate`)
+after the first deploy instead, which saves it to the database. Copying
+`config/candidate.yaml` to the Pi by hand still works as a fallback if you
+prefer to manage it as a file (see
+[README.md's "Where the facts come from"](README.md#where-the-facts-come-from)
+section).
 
 ## 4. Deploy
 
@@ -86,7 +94,8 @@ docker compose exec ollama ollama list   # confirm the model is present
 - **Scheduler**: the daily scrape runs inside the `app` container as long as it's up
   (`restart: unless-stopped` keeps it running across reboots). Set the hour on the
   Settings page of the web UI.
-- **Schema**: the `jobs` table is created/migrated automatically on app start.
+- **Schema**: all tables (`jobs`, `vacancy_snapshots`, `generation_records`,
+  `candidate_profile`) are created/migrated automatically on app start.
 - **Data safety**: Postgres data (`pgdata`) and models (`ollama`) are named volumes;
   generated documents land in `./applications` on the Pi. None of these are wiped by a
   deploy.

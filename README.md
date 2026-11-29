@@ -33,10 +33,12 @@ python -m tests.test_new_adapters
 python -m tests.test_example_configs
 python -m tests.test_werkenvoornederland
 python -m tests.test_generator
+python -m tests.test_candidate_import
 python -m tests.test_tailor
 python -m tests.test_generation_schema
 python -m tests.test_generation
 python -m tests.test_generation_records
+python -m tests.test_candidate_store
 python -m tests.test_ingest
 python -m tests.test_webapp
 ```
@@ -75,6 +77,9 @@ python -m tests.test_webapp
   [Generating from a bare URL](#generating-from-a-bare-url) below.
 - **Daily scrape** — APScheduler runs the pipeline once a day at the configured
   hour, as long as the web app is running.
+- **Profiel** (`/settings/candidate`) — upload your CV and a motivation
+  letter as `.docx`, review the LLM-drafted facts before saving. See
+  [Where the facts come from](#where-the-facts-come-from) below.
 - **Kosten** (`/costs`) — per-month spend on the analyse/tailor pipeline
   specifically, computed from the `generation_records` store; it does not
   include the local-model or Anthropic-raw-HTTP fit-scoring path (see
@@ -98,22 +103,54 @@ filters/buttons are full-width touch targets.
 
 ## CV / motivation-letter generation
 
-Facts (experience, education, skills, contact details) come from
-`config/candidate.yaml` and are rendered as-is — the LLM **never invents
-facts**. The LLM (same backend as the scorer) only writes the tailored CV
-profile paragraph and the letter body, style-guided by your example letters in
-`Solliciteren/Motivatie.docx`. Without a reachable LLM a solid fact-based
-template is used instead, so generation always works.
+Facts (experience, education, skills, contact details) are rendered as-is —
+the LLM **never invents facts**. The LLM (same backend as the scorer) only
+writes the tailored CV profile paragraph and the letter body, style-guided by
+a style-example letter: a previous motivation letter you wrote, used as a
+tone/structure reference, never copied verbatim. Without a reachable LLM a
+solid fact-based template is used instead, so generation always works.
 
-Keep `config/candidate.yaml` up to date when your CV changes. It isn't
-tracked (git-ignored, like the other personal config files); copy
-`config/candidate.example.yaml` to `config/candidate.yaml` and fill in your
-own details. See that file's own comments for the full schema — in short,
-each `experience` entry has a stable `id` and a **bullet bank**: a list of
-`bullets`, each with its own `id`, free-form `tags`, and `nl`/`en` text. A
-future tailoring step (picking/ordering bullets per vacancy) will reference
-these ids; it will only ever select existing bullet text, never write new
-bullet text, so a tailored CV stays verifiable against these facts.
+### Where the facts come from
+
+There are two ways to provide the candidate's facts and the style-example
+letter. The application checks them in this order, independently for each
+of the two pieces — you can, for example, upload your CV while still relying
+on the file-based style-example letter:
+
+1. **Upload via the web UI** (recommended): open **Profiel** in the
+   navigation bar (`/settings/candidate`) and upload your CV and a
+   previously written motivation letter, each as a `.docx` file. The CV is
+   turned into structured data by the LLM (the same conversion the
+   [one-time import helper](#one-time-import-helper) performs); you review
+   and, if needed, correct the resulting YAML before saving — the save step
+   re-validates it with the same checks the LLM-drafted path goes through,
+   so a hand-edit that introduces, say, a duplicate id is rejected rather
+   than stored. Nothing is saved until you click "Profiel opslaan" or
+   "Stijlvoorbeeld opslaan" — an upload never silently overwrites what you
+   already have stored. Both pieces are saved to the database (the
+   `candidate_profile` table on Postgres, or `data/candidate_profile.json`
+   on the local-JSON backend): no file under `config/` to keep in sync when
+   your CV changes, and nothing under `config/` to copy to a new host.
+2. **Files on disk** (legacy, still supported): `config/candidate.yaml` for
+   the facts, and `Solliciteren/Motivatie.docx` for the style-example letter.
+   Used automatically whenever the database has nothing saved yet — a fresh
+   checkout with no uploaded profile behaves exactly as it did before this
+   database-backed storage existed.
+
+Keep whichever source you use up to date when your CV changes. If you use the
+file-based path, `config/candidate.yaml` isn't tracked (git-ignored, like the
+other personal config files); copy `config/candidate.example.yaml` to
+`config/candidate.yaml` and fill in your own details. See that file's own
+comments for the full schema — in short, each `experience` entry has a stable
+`id` and a **bullet bank**: a list of `bullets`, each with its own `id`,
+free-form `tags`, and `nl`/`en` text.
+
+The tailoring step (picking/ordering bullets per vacancy, described
+[below](#analyse--tailor-pipeline)) only ever selects existing bullet text by
+id; it never writes new bullet text. A tailored CV therefore stays verifiable
+against these facts, regardless of which path produced them: a profile
+uploaded through the web UI and one hand-edited in `candidate.yaml` end up as
+the same structured data.
 
 ### Document layout: docxtpl templates
 
@@ -158,7 +195,19 @@ always goes through the Claude API pipeline below). The
 output is for **manual review only** — read it, correct anything wrong or
 missing, then rename/copy it to `config/candidate.yaml` yourself; the script
 never writes there directly. After that one-time bootstrap, `candidate.yaml`
-is the single source of facts.
+is the single source of facts for the file-based path.
+
+For most setups, **uploading your CV through `/settings/candidate`** (see
+[Where the facts come from](#where-the-facts-come-from) above) is simpler.
+It runs the exact same LLM conversion
+(`jobtracker/candidate_import.py`'s `draft_candidate_from_text`), but you
+review and save the result directly in the browser. You also skip the
+plain-text export step: the upload path accepts your CV as a `.docx` file
+directly, converting it to text first with the same module's
+`docx_bytes_to_text`. This CLI tool
+remains useful when you already have a plain-text CV export, or when you
+want to keep editing `config/candidate.yaml` as a file instead of through
+the database.
 
 ### Analyse + tailor pipeline
 
@@ -524,6 +573,12 @@ Edit `CASES` in `score_test.py` to add your own test vacancies.
   `min_salary` / `always_keep_remote`), profile text, `app.scrape_hour`.
   Editable via the web UI.
 - `config/candidate.yaml` — structured CV facts for document generation.
+  **Optional** since CV upload via the web UI was added: see
+  [Where the facts come from](#where-the-facts-come-from) — this file is
+  only the fallback source, used when nothing has been uploaded via
+  `/settings/candidate` yet. The uploaded equivalent lives in the database
+  (the `candidate_profile` table, or `data/candidate_profile.json` on the
+  local-JSON backend), not under `config/`.
 
 The vacancy snapshots written by the `/ingest` page (see
 [Generating from a bare URL](#generating-from-a-bare-url)) use the same
@@ -537,7 +592,10 @@ All three files above hold personal data and are git-ignored. If
 `config/profile.yaml` or `config/candidate.yaml` is missing, the pipeline and
 generator fall back to `config/profile.example.yaml` /
 `config/candidate.example.yaml`, both tracked in the repo — copy whichever
-you need to the real filename and fill in your own details.
+you need to the real filename and fill in your own details. (For
+`candidate.yaml`, the generator checks the database first, so the example
+fallback is only reached when the database has nothing saved either — see
+[Where the facts come from](#where-the-facts-come-from).)
 `config/companies.yaml` has no such runtime fallback; `config/companies.example.yaml`
 is only a reference list of entries to copy in by hand (see the Sources
 section above).
@@ -556,7 +614,9 @@ config/profile.yaml ───┘       ▲                                      
                                │
         run.py (CLI) ── run_web.py (FastAPI UI + APScheduler daily run)
                                │
-        config/candidate.yaml ─┐
+        candidate_profile (DB) ─┐   (uploaded via /settings/candidate;
+        config/candidate.yaml ──┤    falls back to the file when the DB
+        Solliciteren/*.docx ────┤    has nothing saved yet)
         config/templates/*.docx ─► generator (docxtpl) ─► applications/<Company>_<Title>/*.docx
 ```
 
@@ -564,12 +624,21 @@ config/profile.yaml ───┘       ▲                                      
 - `jobtracker/adapters.py` — one function per platform; returns `list[Job]`.
 - `jobtracker/filters.py` — rule filter incl. salary setpoint.
 - `jobtracker/scorer.py` — LLM fit-scoring (local Ollama, or Anthropic).
+- `jobtracker/candidate_store.py` — `candidate_profile` storage (Postgres or
+  local JSON): the structured CV facts and the style-example letter text
+  uploaded via `/settings/candidate`, each saved independently so uploading
+  one doesn't overwrite the other.
 - `jobtracker/generator.py` — the facts-loading, render-context, and
   `.docx`-writing pieces of CV + motivation letter generation: builds the
-  render context from `candidate.yaml` and a `TailorResult`, and renders it
-  into the `config/templates/*.docx` layouts via docxtpl.
-- `jobtracker/candidate_import.py` — one-time CV-text → `candidate.yaml`-shaped
-  draft, used by `import_candidate.py`.
+  render context from the candidate's facts (preferring `candidate_store.py`,
+  falling back to `candidate.yaml`) and a `TailorResult`, and renders it into
+  the `config/templates/*.docx` layouts via docxtpl.
+- `jobtracker/candidate_import.py` — CV-text → `candidate.yaml`-shaped draft
+  via the LLM, used both by `import_candidate.py` (the one-time CLI bootstrap)
+  and by `/settings/candidate`'s resume upload; also holds
+  `docx_bytes_to_text`, which turns an uploaded `.docx`'s raw bytes into
+  plain text for that conversion (table-aware, so a table-laid-out resume
+  template doesn't lose its content).
 - `jobtracker/generation_schema.py` — shared Pydantic models (`AnalysisResult`,
   `TailorResult`) and the pure-code validator for the analyse/tailor pipeline
   below; shared by the live API path and the JSON-handoff path.
@@ -590,7 +659,9 @@ config/profile.yaml ───┘       ▲                                      
   detail re-fetch, trafilatura extraction, optional Playwright fallback.
 - `jobtracker/snapshots.py` — `vacancy_snapshots` storage for ingested vacancies.
 - `jobtracker/pipeline.py` — reusable fetch→filter→score→store run.
-- `jobtracker/webapp.py` — FastAPI UI, setpoints, scheduler.
+- `jobtracker/webapp.py` — FastAPI UI, setpoints, scheduler, and
+  `/settings/candidate` (upload/review/save the candidate's CV and
+  style-example letter).
 - `jobtracker/storage.py` — Postgres / local JSON / Airtable backends.
 - `check_source.py` — stand-alone CLI to verify a candidate `html` source
   (and tune its `link_pattern`) before adding it to `companies.yaml`.

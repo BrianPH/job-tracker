@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+
+<div class="card">
+  <h2>Kandidaatprofiel</h2>
+  {% if store_unavailable %}
+    <p class="err">
+      Kan het opgeslagen profiel niet ophalen (database onbereikbaar) -- wat je
+      hieronder ziet is NIET noodzakelijk leeg, alleen op dit moment onbekend.
+    </p>
+  {% endif %}
+  <p class="muted">
+    Upload je CV en een eerder geschreven motivatiebrief als .docx -- deze vervangen
+    config/candidate.yaml en Solliciteren/Motivatie.docx als bestanden op de Pi.
+    Niets wordt automatisch opgeslagen: controleer en bewerk de tekst hieronder
+    voordat je op "opslaan" klikt.
+  </p>
+</div>
+
+<div class="card">
+  <h3>CV</h3>
+  {% if saved == "resume" %}<p class="ok">Profiel opgeslagen.</p>{% endif %}
+  <p class="muted">
+    Claude zet het geüploade CV om naar gestructureerde gegevens (rollen, bullets,
+    opleiding, vaardigheden, elk met een vaste id) -- dezelfde gegevens die de
+    CV/brief-generatie gebruikt. Controleer de YAML hieronder voordat je opslaat.
+  </p>
+
+  <form method="post" action="/settings/candidate/parse-resume" enctype="multipart/form-data" class="inline">
+    <input type="file" name="resume_file" accept=".docx" required>
+    <button type="submit">CV inlezen met Claude</button>
+  </form>
+
+  {% if candidate_error %}<p class="err" style="margin-top:8px">{{ candidate_error }}</p>{% endif %}
+
+  <form method="post" action="/settings/candidate/save" style="margin-top:12px">
+    <textarea name="candidate_yaml" placeholder="Nog geen profiel opgeslagen -- upload hierboven een CV."
+             style="min-height:420px; font-family:monospace">{{ candidate_yaml }}</textarea>
+    <p><button type="submit">Profiel opslaan</button></p>
+  </form>
+</div>
+
+<div class="card">
+  <h3>Motivatiebrief (stijlvoorbeeld)</h3>
+  {% if saved == "letter" %}<p class="ok">Stijlvoorbeeld opgeslagen.</p>{% endif %}
+  <p class="muted">
+    De tekst wordt gebruikt als stijlvoorbeeld bij het genereren van nieuwe brieven --
+    niet door een LLM verwerkt, dus je kunt de tekst hieronder direct bewerken.
+    Bevat het bestand zowel een Nederlandse als een Engelse brief: zorg dat het
+    Engelse deel begint met "Dear " -- alleen dat deel wordt gebruikt voor een
+    Engelse vacature.
+  </p>
+
+  <form method="post" action="/settings/candidate/parse-letter" enctype="multipart/form-data" class="inline">
+    <input type="file" name="letter_file" accept=".docx" required>
+    <button type="submit">Brief inlezen</button>
+  </form>
+
+  {% if letter_error %}<p class="err" style="margin-top:8px">{{ letter_error }}</p>{% endif %}
+
+  <form method="post" action="/settings/candidate/save-letter" style="margin-top:12px">
+    <textarea name="style_example" placeholder="Nog geen stijlvoorbeeld opgeslagen -- upload hierboven een brief."
+             style="min-height:200px">{{ style_example }}</textarea>
+    <p><button type="submit">Stijlvoorbeeld opslaan</button></p>
+  </form>
+</div>
+
+{% endblock %}
