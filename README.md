@@ -711,5 +711,11 @@ config/profile.yaml ───┘       ▲                                      
       fails, replacing the old silent template fallback
 - [x] Generation review page: requirement map, edit, regenerate, render
 - [x] Prompt caching for the tailor call + per-month cost overview (`/costs`)
+- [x] Candidate profile upload (replaces candidate.yaml/Motivatie.docx files)
+- [x] Token-protected `/api/v1` JSON API (lookup/ingest/generate/status) for
+      a planned browser extension; ingested jobs now persist in the job
+      store and survive a restart
+- [ ] Chrome side-panel extension itself (captures the active tab and talks
+      to `/api/v1`)
 - [ ] E-mail/Slack digest of new high-score matches
 - [ ] Playwright-based adapter for JS-rendered career sites
