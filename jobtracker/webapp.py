@@ -149,17 +149,25 @@ def start_scrape(rescore: bool = False) -> bool:
 
 
 # --- handoff recovery (survives a restart; GENERATION does not) -------------- #
-def _handoff_view(job: Optional[dict]) -> Optional[dict]:
+def _handoff_view(job: Optional[dict], candidate: Optional[dict] = None) -> Optional[dict]:
     """Reconstructs a GENERATION-shaped "handoff" entry from the job's
     persisted status and request.json on disk. GENERATION is purely
     in-memory and empty again after a restart, but the job's status
     ("Wacht op generatie") and request.json both survive one -- without
     this, the download/upload UI would silently disappear on restart even
     though the job is still, correctly, waiting on a human (see deploy.yml,
-    which restarts the container on every push)."""
+    which restarts the container on every push).
+
+    `candidate` lets a caller that's about to check several jobs (see
+    _generation_view) load it once instead of once per job -- load_candidate()
+    is not free (the Postgres-backed candidate store does a schema/connection
+    round trip), and this used to only run for the rare handoff-status job;
+    _rendered_view below made that assumption wrong (see its docstring),
+    so both now take the same optional, lazily-defaulted parameter."""
     if job is None or job.get("status") != generation.HANDOFF_STATUS:
         return None
-    candidate = generator.load_candidate()
+    if candidate is None:
+        candidate = generator.load_candidate()
     lang = generator.detect_language(f"{job.get('title','')} {job.get('description','')}")
     path = generator.application_paths(job, candidate, lang, OUTPUT_DIR)[0].parent / "request.json"
     if not path.is_file():
@@ -172,12 +180,20 @@ def _handoff_view(job: Optional[dict]) -> Optional[dict]:
            "request_path": str(path), "files": []}
 
 
-def _rendered_view(job: Optional[dict]) -> Optional[dict]:
+def _rendered_view(job: Optional[dict], candidate: Optional[dict] = None) -> Optional[dict]:
     """Reconstructs a GENERATION-shaped "done" entry from .docx files
     already on disk, the same "survives a restart via what's already on
     disk" reasoning as _handoff_view() above -- without this, a job that
     was successfully rendered before a restart would show no download
     links at all afterwards, as if it had never been generated.
+
+    Unlike _handoff_view (only ever called for the rare handoff-status
+    job), _generation_view calls this for every job on the board that
+    isn't already in GENERATION -- i.e. most of them, on every page load
+    -- so it takes the same optional pre-loaded `candidate` _handoff_view
+    does, rather than each call paying load_candidate()'s own cost
+    (a fresh PostgresCandidateProfileStore(), including ensure_schema(),
+    on the Postgres backend).
 
     Tries both languages, not just generator.detect_language()'s guess:
     that guess is a simple keyword count over the vacancy text and can
@@ -187,7 +203,8 @@ def _rendered_view(job: Optional[dict]) -> Optional[dict]:
     actually-rendered job look ungenerated instead."""
     if job is None or job.get("status") == generation.HANDOFF_STATUS:
         return None
-    candidate = generator.load_candidate()
+    if candidate is None:
+        candidate = generator.load_candidate()
     for lang in ("nl", "en"):
         cv_path, letter_path = generator.application_paths(job, candidate, lang, OUTPUT_DIR)
         if cv_path.is_file() and letter_path.is_file():
@@ -205,12 +222,14 @@ def _generation_view(jobs: list) -> dict:
     yet rendered) generation has no on-disk trace to reconstruct from and
     is simply lost on restart -- out of scope here, same as before."""
     view = dict(GENERATION)
-    for job in jobs:
-        job_id = job.get("job_id")
-        if job_id and job_id not in view:
-            synthesized = _handoff_view(job) or _rendered_view(job)
-            if synthesized is not None:
-                view[job_id] = synthesized
+    pending = [job for job in jobs if job.get("job_id") and job["job_id"] not in view]
+    if not pending:
+        return view
+    candidate = generator.load_candidate()
+    for job in pending:
+        synthesized = _handoff_view(job, candidate) or _rendered_view(job, candidate)
+        if synthesized is not None:
+            view[job["job_id"]] = synthesized
     return view
 
 
