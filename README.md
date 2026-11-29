@@ -101,6 +101,29 @@ no login, so only use `--lan` on networks you trust.
 The UI is responsive: on phones the vacancy table becomes stacked cards and
 filters/buttons are full-width touch targets.
 
+## JSON API (`/api/v1`) for the browser extension
+
+A separate, token-protected JSON API is being built to support a planned
+Chrome side-panel extension (the extension itself is not part of this
+repository yet). Unlike the HTML pages above, which have no
+authentication at all, this API can trigger paid Anthropic API calls
+programmatically. For that reason, every route under `/api/v1` requires a
+bearer token:
+
+```bash
+# .env
+JOBTRACKER_API_TOKEN=<a long random value, e.g. `openssl rand -hex 32`>
+```
+
+```bash
+curl -H "Authorization: Bearer $JOBTRACKER_API_TOKEN" http://127.0.0.1:8000/api/v1/health
+```
+
+With no `JOBTRACKER_API_TOKEN` set, every `/api/v1` route returns `403` —
+the API is off by default, not silently open. CORS is not enabled on this
+app, so no other website open in the same browser can call this API even
+if it somehow obtained the token.
+
 ## CV / motivation-letter generation
 
 Facts (experience, education, skills, contact details) are rendered as-is —

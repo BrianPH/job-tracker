@@ -34,6 +34,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from . import api
 from . import candidate_import
 from . import candidate_store
 from . import generation
@@ -48,6 +49,7 @@ from .pipeline import ROOT, load_env, load_profile, run_pipeline
 from .storage import make_store
 
 app = FastAPI(title="job-tracker")
+app.include_router(api.router)
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 STATUSES = ["New", "Reviewing", "Applied", "Rejected", generation.HANDOFF_STATUS]
@@ -844,6 +846,17 @@ def _reschedule():
 @app.on_event("startup")
 def _start_scheduler():
     global _scheduler
+    # Every other env-dependent read in this file goes through a lazy
+    # load_env() buried inside _store()/_candidate_store() (called on the
+    # FIRST request that happens to need one of those) -- api.py's
+    # require_api_token reads JOBTRACKER_API_TOKEN directly via os.getenv,
+    # with no such store indirection, so it would see "" (API disabled)
+    # for every request up until whichever lazy call happens to fire
+    # first. Calling it here, unconditionally, at startup (not inside the
+    # try/except below, which returns early when apscheduler isn't
+    # installed) guarantees .env is loaded before the app ever serves a
+    # request.
+    load_env()
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
     except ImportError:
