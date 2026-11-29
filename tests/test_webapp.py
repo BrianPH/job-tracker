@@ -969,6 +969,9 @@ def main():
         assert data["test:1"]["source"] == before["source"]
         assert data["test:1"]["status"] == before["status"]
         assert data["test:1"]["fit_score"] == before["fit_score"]
+        # The existing row's clean URL wins over the freshly-captured,
+        # tracking-tagged one -- every other view of this job already uses it.
+        assert data["test:1"]["url"] == before["url"]
         print("PASS /api/v1/ingest updates an already-tracked scraped job instead of duplicating it")
 
         from jobtracker.ingest import IngestInputError, ThinContentError

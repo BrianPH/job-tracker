@@ -79,10 +79,16 @@ def test_require_api_token_rejects_a_non_ascii_header_without_crashing():
     # 500 here would be worse than a wrong-token 403: it would let an
     # unauthenticated caller distinguish "token configured" (500) from
     # "token not configured" (403) by probing with a non-ASCII header.
+    #
+    # Passed as a raw (bytes, bytes) header pair, not a str value: httpx
+    # encodes a str header value as ascii client-side and would raise
+    # UnicodeEncodeError before the request is even sent, so a plain
+    # `headers={"Authorization": "Bearer éclair"}` never reaches the
+    # server-side code this test exists to exercise.
     os.environ["JOBTRACKER_API_TOKEN"] = "s3cr3t"
     try:
         r = _client().get("/api/v1/health",
-                          headers={"Authorization": "Bearer éclair"})
+                          headers=[(b"authorization", b"Bearer \xe9clair")])
         assert r.status_code == 403
         print("PASS a non-ASCII bearer token 403s instead of crashing")
     finally:

@@ -156,13 +156,18 @@ def ingest_endpoint(payload: IngestRequest) -> dict:
     # see models.Job), so without this check re-capturing a scraped job's
     # page would upsert a second, separate row instead of updating the
     # one _find_job_by_url (and /api/v1/jobs/lookup) would find. Reusing
-    # the existing row's job_id AND source makes this an update of that
+    # the existing row's job_id/source/url makes this an update of that
     # same row -- upsert()'s own COALESCE/preserve-if-empty handling
     # (see _persist_ingested_job) still protects its status/fit_score.
+    # `url` is kept too: the captured URL may carry tracking params a
+    # fresh browser visit picked up (normalize_url() only affects the id,
+    # not the stored field), and the existing row's URL is the one every
+    # other view of this job (the board, /jobs/{id}/review) already uses.
     existing = _find_job_by_url(webapp._store(), payload.url)
     if existing is not None:
         record = {**record, "job_id": existing["job_id"],
-                 "source": existing.get("source") or record["source"]}
+                 "source": existing.get("source") or record["source"],
+                 "url": existing.get("url") or record["url"]}
     job = webapp._persist_ingested_job(record)
     return {"job_id": job["job_id"], "title": job.get("title", ""),
            "company": job.get("company", ""), "status": job.get("status", "")}
