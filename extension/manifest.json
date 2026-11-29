@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Job Tracker Capture",
+  "version": "0.1.0",
+  "description": "E1 spike: capture the active tab's vacancy text and show its length. No server call yet (see /workspace/plans/job-tracker-browser-extension.md).",
+  "permissions": ["sidePanel", "activeTab", "scripting"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  }
+}
