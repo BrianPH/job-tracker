@@ -40,6 +40,7 @@ def main():
 
     from fastapi.testclient import TestClient
     from jobtracker import generator, webapp
+    from jobtracker.models import Job
     from jobtracker.storage import LocalJSONStore
 
     webapp._store = lambda: LocalJSONStore(str(store_path))  # patch store factory
@@ -217,8 +218,10 @@ def main():
                                          "paste_text": ""}, follow_redirects=True)
     assert r.status_code == 200
     assert "Data Engineer" in r.text and "Acme" in r.text
-    assert webapp.ADHOC_JOBS.get("ingest:abc123") == fake_job
-    print("PASS ingest success path shows the generated job and stores it in ADHOC_JOBS")
+    stored = json.loads(store_path.read_text())["ingest:abc123"]
+    assert stored["title"] == "Data Engineer" and stored["company"] == "Acme"
+    assert stored["source"] == "Ingested"
+    print("PASS ingest success path shows the generated job and persists it in the job store")
 
     # --- issue #11/M3b: JSON handoff routes ------------------------------- #
     from jobtracker.generation import HANDOFF_STATUS
@@ -239,14 +242,16 @@ def main():
     assert "download request.json" in r.text and "upload generation.json" in r.text
     print("PASS index page renders the handoff download/upload block without error")
 
-    webapp.ADHOC_JOBS["adhoc:handoff"] = {**fake_job, "job_id": "adhoc:handoff"}
+    webapp._store().upsert([Job(**{**fake_job, "job_id": "adhoc:handoff"})])
     webapp.GENERATION["adhoc:handoff"] = {"state": "handoff", "error": "no credit",
                                           "request_path": str(request_json_path), "files": []}
     r = client.get("/ingest?job_id=adhoc:handoff")
     assert r.status_code == 200
     assert "Upload generation.json" in r.text
-    webapp.ADHOC_JOBS.pop("adhoc:handoff", None)
     webapp.GENERATION.pop("adhoc:handoff", None)
+    data = json.loads(store_path.read_text())
+    data.pop("adhoc:handoff", None)
+    store_path.write_text(json.dumps(data), encoding="utf-8")
     print("PASS ingest page renders the handoff download/upload block without error")
 
     r = client.get("/jobs/unknown-job/request.json")
@@ -326,10 +331,10 @@ def main():
         assert r.status_code == 303 and r.headers["location"] == "/"
         print("PASS generation-upload for an unknown job redirects without error")
 
-        # --- _set_status_fn: DB-backed job vs. ADHOC_JOBS job go to
-        # different sinks -- exercised through the real (unmocked) upload
-        # route, so this proves the actual wiring, not just the helper in
-        # isolation.
+        # --- _set_status_fn always goes through the store now -- exercised
+        # through the real (unmocked) upload route for both a scraped job
+        # and a persisted ingested job, so this proves the actual wiring,
+        # not just the helper in isolation.
         valid_generation_json = {
             "language": "en", "profile": "A tailored profile. " * 10,
             "experience_order": ["examplecorp"],
@@ -352,16 +357,14 @@ def main():
         finally:
             webapp._store().update_status("test:2", "New")
 
-        webapp.ADHOC_JOBS["ingest:abc123"]["status"] = HANDOFF_STATUS
+        webapp._store().update_status("ingest:abc123", HANDOFF_STATUS)
         files = {"generation_file": ("generation.json",
                                      json.dumps(valid_generation_json).encode(),
                                      "application/json")}
         r = client.post("/jobs/ingest:abc123/generation-upload", files=files, follow_redirects=False)
         assert r.status_code == 303
-        assert webapp.ADHOC_JOBS["ingest:abc123"]["status"] == "New"
-        # must NOT have touched the real job store for an id it has no row for
-        assert "ingest:abc123" not in json.loads(store_path.read_text())
-        print("PASS generation-upload for an ADHOC job restores status in ADHOC_JOBS, not the store")
+        assert json.loads(store_path.read_text())["ingest:abc123"]["status"] == "New"
+        print("PASS generation-upload for a persisted ingested job restores status via the store")
         webapp.DRAFTS.clear()
 
         # --- review page (issue #12): GET/regenerate/render ---------------- #

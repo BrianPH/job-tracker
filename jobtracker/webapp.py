@@ -45,6 +45,7 @@ from . import tailor
 from .generation_schema import ground_tailor_result
 from .generator import OUTPUT_DIR
 from .ingest import IngestInputError, ThinContentError, ingest_url
+from .models import Job
 from .pipeline import ROOT, load_env, load_profile, run_pipeline
 from .storage import make_store
 
@@ -63,7 +64,6 @@ GENERATION = {}
 # returns on a "draft" state ({"job","candidate","analysis","lang","style_example",
 # "result"}) -- the review page (issue #12) reads/edits this; only Render clears it.
 DRAFTS = {}
-ADHOC_JOBS = {}  # job_id -> job dict, for jobs ingested from a URL/paste (not in the DB)
 # /settings/candidate: a parsed-but-not-yet-saved draft, same "ephemeral
 # in-memory state, cleared once saved" shape as DRAFTS above -- but a
 # single slot, not keyed by job_id, since there's one local user and one
@@ -284,22 +284,29 @@ def scrape_log():
 
 # --- CV / letter generation --------------------------------------------------- #
 def _set_status_fn(job_id: str) -> Callable[[str], None]:
-    """ADHOC_JOBS (ingested from a URL/paste) aren't rows in the real store --
-    their status lives only in that in-memory dict, so a handoff/upload on
-    one of them must update it there instead of calling store.update_status
-    (which would silently no-op: no row with that job_id exists)."""
-    if job_id in ADHOC_JOBS:
-        def _set(status: str) -> None:
-            ADHOC_JOBS[job_id]["status"] = status
-        return _set
-
     def _set(status: str) -> None:
         _store().update_status(job_id, status)
     return _set
 
 
+# Jobs ingested via /ingest or /api/v1/ingest (see _persist_ingested_job
+# below) are rows in the real store like any scraped job, but still
+# tagged with one of these three `source` values -- used ONLY to decide
+# where to redirect after a generate/upload action, not for anything
+# storage-related (that distinction disappeared once these jobs started
+# living in the real store instead of the old in-memory ADHOC_JOBS dict).
+_INGEST_SOURCES = {"Ingested", "Pasted", "Extension"}
+
+
 def _redirect_target(job_id: str) -> str:
-    return f"/ingest?job_id={job_id}" if job_id in ADHOC_JOBS else "/"
+    """An ingested job's generate/upload actions redirect back to its
+    focused /ingest?job_id=... view (title/company/generation status,
+    without the rest of the board) -- a scraped job's redirect to "/"
+    instead."""
+    job = _get_job(job_id)
+    if job and job.get("source") in _INGEST_SOURCES:
+        return f"/ingest?job_id={job_id}"
+    return "/"
 
 
 def _generate_worker(job_id: str, job: dict):
@@ -319,7 +326,23 @@ def _generate_worker(job_id: str, job: dict):
 
 
 def _get_job(job_id: str) -> Optional[dict]:
-    return _store().get(job_id) or ADHOC_JOBS.get(job_id)
+    return _store().get(job_id)
+
+
+def _persist_ingested_job(record: dict) -> dict:
+    """Upserts a job dict (ingest.ingest_url()/ingest_captured()'s return
+    value) into the real job store -- replaces the old in-memory
+    ADHOC_JOBS dict, so an ingested job now shows on the main board like
+    any scraped job and survives a restart. Returns the STORED row, not
+    the raw `record`: on a re-ingest of a URL that is already a row (same
+    job_id -- ingest.py's job ids are derived from the URL, not from this
+    call), upsert() preserves that row's status/fit_score/fit_reason
+    (same conflict handling every scraped job gets, see storage.py's
+    CONFLICT_UPDATE_COLUMNS/COALESCE_COLUMNS) rather than resetting them
+    to the ingest path's fresh defaults (status="New", fit_score=None)."""
+    store = _store()
+    store.upsert([Job(**record)])
+    return store.get(record["job_id"]) or record
 
 
 @app.post("/jobs/{job_id}/generate")
@@ -519,7 +542,7 @@ def review_render(job_id: str, profile: str = Form(""), letter: str = Form(""),
 # --- generate from a bare URL / pasted text ----------------------------------- #
 @app.get("/ingest", response_class=HTMLResponse)
 def ingest_form(request: Request, job_id: str = ""):
-    job = ADHOC_JOBS.get(job_id) if job_id else None
+    job = _get_job(job_id) if job_id else None
     return templates.TemplateResponse(request, "ingest.html", {
         "job": job, "job_id": job_id, "generation": _generation_view([job] if job else []),
         "error": "", "url": "",
@@ -548,8 +571,8 @@ def ingest_submit(background_tasks: BackgroundTasks,
         params = urlencode({"error": "fetch_failed", "url": url})
         return RedirectResponse(f"/ingest/error?{params}", status_code=303)
 
+    job = _persist_ingested_job(job)
     job_id = job["job_id"]
-    ADHOC_JOBS[job_id] = job
     current = GENERATION.get(job_id, {})
     if current.get("state") != "running":
         DRAFTS.pop(job_id, None)  # same stale-draft guard as generate(), above
