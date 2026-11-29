@@ -29,8 +29,6 @@ from pydantic import BaseModel, Field
 from . import ingest as ingest_module
 from .models import Job
 
-router = APIRouter(prefix="/api/v1")
-
 # jobtracker/webapp.py does `from . import api` and mounts `router` on its
 # FastAPI app -- importing it back here at module level would be a real
 # circular import (webapp.py isn't finished executing yet at that point,
@@ -58,14 +56,31 @@ def require_api_token(authorization: str = Header(default="")) -> None:
     and I guessed wrong", which would otherwise leak whether the API is
     even turned on to anything that can reach the LAN. Uses
     secrets.compare_digest rather than `==` to avoid a timing side
-    channel on the token comparison itself."""
+    channel on the token comparison itself -- compared as utf-8 bytes, not
+    str: Starlette decodes headers as latin-1, so a header containing a
+    non-ASCII byte (e.g. `Authorization: Bearer \xe9`) makes `token` a str
+    with non-ASCII characters, and compare_digest raises TypeError on that
+    combination. Encoding both sides to bytes first means the comparison
+    can never raise -- it just fails, like any other wrong token -- so a
+    non-ASCII header can't crash into a 500 that would otherwise leak
+    "the API is enabled" (403 vs. an unhandled exception) to an
+    unauthenticated caller."""
     configured = _configured_token()
     scheme, _, token = authorization.partition(" ")
-    if not configured or scheme != "Bearer" or not secrets.compare_digest(token, configured):
+    valid = bool(configured) and scheme == "Bearer" and secrets.compare_digest(
+        token.encode("utf-8"), configured.encode("utf-8"))
+    if not valid:
         raise HTTPException(status_code=403, detail="Invalid or missing API token.")
 
 
-@router.get("/health", dependencies=[Depends(require_api_token)])
+# Dependency applied at the ROUTER level (not repeated on each @router.*
+# decorator below) so a route added here in the future is protected by
+# default -- forgetting the per-route `dependencies=[Depends(...)]` used
+# to mean an unprotected route shipping silently.
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_token)])
+
+
+@router.get("/health")
 def health() -> dict:
     return {"status": "ok"}
 
@@ -95,7 +110,7 @@ def _find_job_by_url(store, url: str) -> Optional[dict]:
                 if ingest_module.normalize_url(j.get("url") or "") == normalized), None)
 
 
-@router.post("/jobs/lookup", dependencies=[Depends(require_api_token)])
+@router.post("/jobs/lookup")
 def lookup_job(payload: LookupRequest) -> dict:
     from . import webapp
     job = _find_job_by_url(webapp._store(), payload.url)
@@ -120,7 +135,7 @@ class IngestRequest(BaseModel):
     selection: str = Field(default="", max_length=200_000)
 
 
-@router.post("/ingest", dependencies=[Depends(require_api_token)])
+@router.post("/ingest")
 def ingest_endpoint(payload: IngestRequest) -> dict:
     from . import webapp
     try:
@@ -134,6 +149,20 @@ def ingest_endpoint(payload: IngestRequest) -> dict:
             status_code=422,
             detail="Could not extract enough vacancy text from the page. "
                    "Select the vacancy text and try again.")
+    # ingest_captured() always derives job_id as make_id("ingest",
+    # normalize_url(url)) -- correct for dedup against ANOTHER extension
+    # capture of the same URL, but a job already tracked via the SCRAPE
+    # pipeline has a different id (make_id(source, company, title, url),
+    # see models.Job), so without this check re-capturing a scraped job's
+    # page would upsert a second, separate row instead of updating the
+    # one _find_job_by_url (and /api/v1/jobs/lookup) would find. Reusing
+    # the existing row's job_id AND source makes this an update of that
+    # same row -- upsert()'s own COALESCE/preserve-if-empty handling
+    # (see _persist_ingested_job) still protects its status/fit_score.
+    existing = _find_job_by_url(webapp._store(), payload.url)
+    if existing is not None:
+        record = {**record, "job_id": existing["job_id"],
+                 "source": existing.get("source") or record["source"]}
     job = webapp._persist_ingested_job(record)
     return {"job_id": job["job_id"], "title": job.get("title", ""),
            "company": job.get("company", ""), "status": job.get("status", "")}
@@ -142,8 +171,7 @@ def ingest_endpoint(payload: IngestRequest) -> dict:
 # --------------------------------------------------------------------------- #
 # generate + poll                                                             #
 # --------------------------------------------------------------------------- #
-@router.post("/jobs/{job_id}/generate", status_code=202,
-            dependencies=[Depends(require_api_token)])
+@router.post("/jobs/{job_id}/generate", status_code=202)
 def generate_endpoint(job_id: str, background_tasks: BackgroundTasks) -> dict:
     # `language`/`instructions` are part of the overall API design
     # (job-tracker-browser-extension.md section 3.1) but wiring them into
@@ -158,7 +186,7 @@ def generate_endpoint(job_id: str, background_tasks: BackgroundTasks) -> dict:
     return {"job_id": job_id, "state": "running", "already_running": not started}
 
 
-@router.get("/jobs/{job_id}/generation", dependencies=[Depends(require_api_token)])
+@router.get("/jobs/{job_id}/generation")
 def generation_status_endpoint(job_id: str) -> dict:
     from . import webapp
     job = webapp._get_job(job_id)
@@ -186,7 +214,7 @@ class StatusRequest(BaseModel):
     status: str
 
 
-@router.post("/jobs/{job_id}/status", dependencies=[Depends(require_api_token)])
+@router.post("/jobs/{job_id}/status")
 def set_status_endpoint(job_id: str, payload: StatusRequest) -> dict:
     from . import webapp
     if payload.status not in webapp.STATUSES:

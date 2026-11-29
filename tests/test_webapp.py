@@ -942,6 +942,35 @@ def main():
         assert json.loads(store_path.read_text())["ingest:api1"]["source"] == "Extension"
         print("PASS /api/v1/ingest persists the captured job into the real job store")
 
+        # Regression test: /api/v1/ingest must UPDATE a job _find_job_by_url
+        # can already locate by URL, not create a second row under the
+        # ingest_captured()-derived id -- test:1 is a SCRAPED job (fixture
+        # above) tracked at https://example.com/1; re-capturing that same
+        # vacancy via the extension (a differently-tracked link to it) must
+        # land on test:1's row, preserving its status/fit_score, not spawn
+        # an "ingest:..." duplicate the main board would then show twice.
+        before = dict(json.loads(store_path.read_text())["test:1"])
+        fake_recapture = {"job_id": "ingest:should-not-be-used", "title": "Bioinformatician II",
+                         "company": "GenomeScan", "source": "Extension",
+                         "url": "https://example.com/1?utm_source=newsletter",
+                         "description": "Updated vacancy text.", "location": "", "remote": False,
+                         "salary": "", "posted_date": "", "status": "New", "fit_score": None,
+                         "fit_reason": "", "fit_persona": ""}
+        with patch("jobtracker.api.ingest_module.ingest_captured",
+                  lambda url, **kw: fake_recapture):
+            r = client.post("/api/v1/ingest",
+                            json={"url": "https://example.com/1?utm_source=newsletter"},
+                            headers=auth)
+        assert r.status_code == 200
+        assert r.json()["job_id"] == "test:1"
+        data = json.loads(store_path.read_text())
+        assert "ingest:should-not-be-used" not in data
+        assert data["test:1"]["title"] == "Bioinformatician II"
+        assert data["test:1"]["source"] == before["source"]
+        assert data["test:1"]["status"] == before["status"]
+        assert data["test:1"]["fit_score"] == before["fit_score"]
+        print("PASS /api/v1/ingest updates an already-tracked scraped job instead of duplicating it")
+
         from jobtracker.ingest import IngestInputError, ThinContentError
         with patch("jobtracker.api.ingest_module.ingest_captured",
                   lambda url, **kw: (_ for _ in ()).throw(IngestInputError("bad input"))):

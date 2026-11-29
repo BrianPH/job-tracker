@@ -71,6 +71,45 @@ def test_require_api_token_uses_constant_time_comparison():
     print("PASS require_api_token uses secrets.compare_digest")
 
 
+def test_require_api_token_rejects_a_non_ascii_header_without_crashing():
+    # Regression test: Starlette decodes headers as latin-1, so a
+    # non-ASCII byte in the Authorization header makes `token` a str with
+    # non-ASCII characters -- secrets.compare_digest raises TypeError on
+    # that combination unless both sides are encoded to bytes first. A
+    # 500 here would be worse than a wrong-token 403: it would let an
+    # unauthenticated caller distinguish "token configured" (500) from
+    # "token not configured" (403) by probing with a non-ASCII header.
+    os.environ["JOBTRACKER_API_TOKEN"] = "s3cr3t"
+    try:
+        r = _client().get("/api/v1/health",
+                          headers={"Authorization": "Bearer éclair"})
+        assert r.status_code == 403
+        print("PASS a non-ASCII bearer token 403s instead of crashing")
+    finally:
+        os.environ.pop("JOBTRACKER_API_TOKEN", None)
+
+
+def test_every_api_v1_route_requires_the_token():
+    # The router-level `dependencies=[Depends(require_api_token)]` (not
+    # one `dependencies=` per route) is what guarantees this for any
+    # route added later too -- this test just confirms it holds today for
+    # every route that currently exists.
+    os.environ.pop("JOBTRACKER_API_TOKEN", None)
+    client = _client()
+    routes = [
+        ("get", "/api/v1/health"),
+        ("post", "/api/v1/jobs/lookup"),
+        ("post", "/api/v1/ingest"),
+        ("post", "/api/v1/jobs/x/generate"),
+        ("get", "/api/v1/jobs/x/generation"),
+        ("post", "/api/v1/jobs/x/status"),
+    ]
+    for method, path in routes:
+        r = getattr(client, method)(path, json={})
+        assert r.status_code == 403, f"{method.upper()} {path} did not 403 without a token"
+    print("PASS every /api/v1 route 403s without a configured token")
+
+
 if __name__ == "__main__":
     test_health_requires_a_configured_token()
     test_health_rejects_a_missing_authorization_header()
@@ -78,4 +117,6 @@ if __name__ == "__main__":
     test_health_rejects_a_non_bearer_scheme()
     test_health_accepts_the_correct_bearer_token()
     test_require_api_token_uses_constant_time_comparison()
+    test_require_api_token_rejects_a_non_ascii_header_without_crashing()
+    test_every_api_v1_route_requires_the_token()
     print("\nAll api tests passed.")
