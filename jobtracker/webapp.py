@@ -34,6 +34,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from . import api
 from . import candidate_import
 from . import candidate_store
 from . import generation
@@ -44,10 +45,12 @@ from . import tailor
 from .generation_schema import ground_tailor_result
 from .generator import OUTPUT_DIR
 from .ingest import IngestInputError, ThinContentError, ingest_url
+from .models import Job
 from .pipeline import ROOT, load_env, load_profile, run_pipeline
 from .storage import make_store
 
 app = FastAPI(title="job-tracker")
+app.include_router(api.router)
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 STATUSES = ["New", "Reviewing", "Applied", "Rejected", generation.HANDOFF_STATUS]
@@ -61,7 +64,6 @@ GENERATION = {}
 # returns on a "draft" state ({"job","candidate","analysis","lang","style_example",
 # "result"}) -- the review page (issue #12) reads/edits this; only Render clears it.
 DRAFTS = {}
-ADHOC_JOBS = {}  # job_id -> job dict, for jobs ingested from a URL/paste (not in the DB)
 # /settings/candidate: a parsed-but-not-yet-saved draft, same "ephemeral
 # in-memory state, cleared once saved" shape as DRAFTS above -- but a
 # single slot, not keyed by job_id, since there's one local user and one
@@ -147,17 +149,25 @@ def start_scrape(rescore: bool = False) -> bool:
 
 
 # --- handoff recovery (survives a restart; GENERATION does not) -------------- #
-def _handoff_view(job: Optional[dict]) -> Optional[dict]:
+def _handoff_view(job: Optional[dict], candidate: Optional[dict] = None) -> Optional[dict]:
     """Reconstructs a GENERATION-shaped "handoff" entry from the job's
     persisted status and request.json on disk. GENERATION is purely
     in-memory and empty again after a restart, but the job's status
     ("Wacht op generatie") and request.json both survive one -- without
     this, the download/upload UI would silently disappear on restart even
     though the job is still, correctly, waiting on a human (see deploy.yml,
-    which restarts the container on every push)."""
+    which restarts the container on every push).
+
+    `candidate` lets a caller that's about to check several jobs (see
+    _generation_view) load it once instead of once per job -- load_candidate()
+    is not free (the Postgres-backed candidate store does a schema/connection
+    round trip), and this used to only run for the rare handoff-status job;
+    _rendered_view below made that assumption wrong (see its docstring),
+    so both now take the same optional, lazily-defaulted parameter."""
     if job is None or job.get("status") != generation.HANDOFF_STATUS:
         return None
-    candidate = generator.load_candidate()
+    if candidate is None:
+        candidate = generator.load_candidate()
     lang = generator.detect_language(f"{job.get('title','')} {job.get('description','')}")
     path = generator.application_paths(job, candidate, lang, OUTPUT_DIR)[0].parent / "request.json"
     if not path.is_file():
@@ -170,17 +180,56 @@ def _handoff_view(job: Optional[dict]) -> Optional[dict]:
            "request_path": str(path), "files": []}
 
 
+def _rendered_view(job: Optional[dict], candidate: Optional[dict] = None) -> Optional[dict]:
+    """Reconstructs a GENERATION-shaped "done" entry from .docx files
+    already on disk, the same "survives a restart via what's already on
+    disk" reasoning as _handoff_view() above -- without this, a job that
+    was successfully rendered before a restart would show no download
+    links at all afterwards, as if it had never been generated.
+
+    Unlike _handoff_view (only ever called for the rare handoff-status
+    job), _generation_view calls this for every job on the board that
+    isn't already in GENERATION -- i.e. most of them, on every page load
+    -- so it takes the same optional pre-loaded `candidate` _handoff_view
+    does, rather than each call paying load_candidate()'s own cost
+    (a fresh PostgresCandidateProfileStore(), including ensure_schema(),
+    on the Postgres backend).
+
+    Tries both languages, not just generator.detect_language()'s guess:
+    that guess is a simple keyword count over the vacancy text and can
+    disagree with whichever language the job was actually tailored and
+    rendered in -- cheap enough to check both application_paths() given
+    there are only two, and silently guessing wrong here would make an
+    actually-rendered job look ungenerated instead."""
+    if job is None or job.get("status") == generation.HANDOFF_STATUS:
+        return None
+    if candidate is None:
+        candidate = generator.load_candidate()
+    for lang in ("nl", "en"):
+        cv_path, letter_path = generator.application_paths(job, candidate, lang, OUTPUT_DIR)
+        if cv_path.is_file() and letter_path.is_file():
+            rel = [str(p.relative_to(OUTPUT_DIR)).replace("\\", "/")
+                  for p in (cv_path, letter_path)]
+            return {"state": "done", "files": rel, "lang": lang}
+    return None
+
+
 def _generation_view(jobs: list) -> dict:
-    """GENERATION, with a synthesized handoff entry added for any job whose
-    status says it's waiting on a human but has no (fresher) in-memory
-    entry -- e.g. right after a restart."""
+    """GENERATION, with a synthesized handoff or done entry added for any
+    job whose on-disk state (status + request.json, or already-rendered
+    .docx files) says otherwise but has no (fresher) in-memory entry --
+    e.g. right after a restart. A "running" or "draft" (reviewed but not
+    yet rendered) generation has no on-disk trace to reconstruct from and
+    is simply lost on restart -- out of scope here, same as before."""
     view = dict(GENERATION)
-    for job in jobs:
-        job_id = job.get("job_id")
-        if job_id and job_id not in view:
-            synthesized = _handoff_view(job)
-            if synthesized is not None:
-                view[job_id] = synthesized
+    pending = [job for job in jobs if job.get("job_id") and job["job_id"] not in view]
+    if not pending:
+        return view
+    candidate = generator.load_candidate()
+    for job in pending:
+        synthesized = _handoff_view(job, candidate) or _rendered_view(job, candidate)
+        if synthesized is not None:
+            view[job["job_id"]] = synthesized
     return view
 
 
@@ -282,22 +331,29 @@ def scrape_log():
 
 # --- CV / letter generation --------------------------------------------------- #
 def _set_status_fn(job_id: str) -> Callable[[str], None]:
-    """ADHOC_JOBS (ingested from a URL/paste) aren't rows in the real store --
-    their status lives only in that in-memory dict, so a handoff/upload on
-    one of them must update it there instead of calling store.update_status
-    (which would silently no-op: no row with that job_id exists)."""
-    if job_id in ADHOC_JOBS:
-        def _set(status: str) -> None:
-            ADHOC_JOBS[job_id]["status"] = status
-        return _set
-
     def _set(status: str) -> None:
         _store().update_status(job_id, status)
     return _set
 
 
+# Jobs ingested via /ingest or /api/v1/ingest (see _persist_ingested_job
+# below) are rows in the real store like any scraped job, but still
+# tagged with one of these three `source` values -- used ONLY to decide
+# where to redirect after a generate/upload action, not for anything
+# storage-related (that distinction disappeared once these jobs started
+# living in the real store instead of the old in-memory ADHOC_JOBS dict).
+_INGEST_SOURCES = {"Ingested", "Pasted", "Extension"}
+
+
 def _redirect_target(job_id: str) -> str:
-    return f"/ingest?job_id={job_id}" if job_id in ADHOC_JOBS else "/"
+    """An ingested job's generate/upload actions redirect back to its
+    focused /ingest?job_id=... view (title/company/generation status,
+    without the rest of the board) -- a scraped job's redirect to "/"
+    instead."""
+    job = _get_job(job_id)
+    if job and job.get("source") in _INGEST_SOURCES:
+        return f"/ingest?job_id={job_id}"
+    return "/"
 
 
 def _generate_worker(job_id: str, job: dict):
@@ -317,7 +373,41 @@ def _generate_worker(job_id: str, job: dict):
 
 
 def _get_job(job_id: str) -> Optional[dict]:
-    return _store().get(job_id) or ADHOC_JOBS.get(job_id)
+    return _store().get(job_id)
+
+
+def _persist_ingested_job(record: dict) -> dict:
+    """Upserts a job dict (ingest.ingest_url()/ingest_captured()'s return
+    value) into the real job store -- replaces the old in-memory
+    ADHOC_JOBS dict, so an ingested job now shows on the main board like
+    any scraped job and survives a restart. Returns the STORED row, not
+    the raw `record`: on a re-ingest of a URL that is already a row (same
+    job_id -- ingest.py's job ids are derived from the URL, not from this
+    call), upsert() preserves that row's status/fit_score/fit_reason
+    (same conflict handling every scraped job gets, see storage.py's
+    CONFLICT_UPDATE_COLUMNS/COALESCE_COLUMNS) rather than resetting them
+    to the ingest path's fresh defaults (status="New", fit_score=None)."""
+    store = _store()
+    store.upsert([Job(**record)])
+    return store.get(record["job_id"]) or record
+
+
+def _start_generation(job_id: str, job: dict, background_tasks: BackgroundTasks) -> bool:
+    """Starts generation for `job` in the background unless one is already
+    running for this job_id (returns False, a no-op, in that case).
+    Shared by the HTML /jobs/{id}/generate and /ingest routes AND the
+    JSON /api/v1/jobs/{id}/generate route below, so the three can't drift
+    out of sync with each other."""
+    if GENERATION.get(job_id, {}).get("state") == "running":
+        return False
+    # Drop any stale draft from a PRIOR generation of this job now,
+    # synchronously -- not in the background worker -- so a GET
+    # /jobs/{id}/review in the window before the worker finishes can't
+    # still serve (or Render) a superseded draft.
+    DRAFTS.pop(job_id, None)
+    GENERATION[job_id] = {"state": "running", "files": []}
+    background_tasks.add_task(_generate_worker, job_id, job)
+    return True
 
 
 @app.post("/jobs/{job_id}/generate")
@@ -325,15 +415,7 @@ def generate(job_id: str, background_tasks: BackgroundTasks):
     job = _get_job(job_id)
     if job is None:
         return RedirectResponse("/", status_code=303)
-    current = GENERATION.get(job_id, {})
-    if current.get("state") != "running":
-        # Drop any stale draft from a PRIOR generation of this job now,
-        # synchronously -- not in the background worker -- so a GET
-        # /jobs/{id}/review in the window before the worker finishes can't
-        # still serve (or Render) a superseded draft.
-        DRAFTS.pop(job_id, None)
-        GENERATION[job_id] = {"state": "running", "files": []}
-        background_tasks.add_task(_generate_worker, job_id, job)
+    _start_generation(job_id, job, background_tasks)
     return RedirectResponse(_redirect_target(job_id), status_code=303)
 
 
@@ -517,7 +599,7 @@ def review_render(job_id: str, profile: str = Form(""), letter: str = Form(""),
 # --- generate from a bare URL / pasted text ----------------------------------- #
 @app.get("/ingest", response_class=HTMLResponse)
 def ingest_form(request: Request, job_id: str = ""):
-    job = ADHOC_JOBS.get(job_id) if job_id else None
+    job = _get_job(job_id) if job_id else None
     return templates.TemplateResponse(request, "ingest.html", {
         "job": job, "job_id": job_id, "generation": _generation_view([job] if job else []),
         "error": "", "url": "",
@@ -546,13 +628,9 @@ def ingest_submit(background_tasks: BackgroundTasks,
         params = urlencode({"error": "fetch_failed", "url": url})
         return RedirectResponse(f"/ingest/error?{params}", status_code=303)
 
+    job = _persist_ingested_job(job)
     job_id = job["job_id"]
-    ADHOC_JOBS[job_id] = job
-    current = GENERATION.get(job_id, {})
-    if current.get("state") != "running":
-        DRAFTS.pop(job_id, None)  # same stale-draft guard as generate(), above
-        GENERATION[job_id] = {"state": "running", "files": []}
-        background_tasks.add_task(_generate_worker, job_id, job)
+    _start_generation(job_id, job, background_tasks)
     return RedirectResponse(f"/ingest?job_id={job_id}", status_code=303)
 
 
@@ -844,6 +922,17 @@ def _reschedule():
 @app.on_event("startup")
 def _start_scheduler():
     global _scheduler
+    # Every other env-dependent read in this file goes through a lazy
+    # load_env() buried inside _store()/_candidate_store() (called on the
+    # FIRST request that happens to need one of those) -- api.py's
+    # require_api_token reads JOBTRACKER_API_TOKEN directly via os.getenv,
+    # with no such store indirection, so it would see "" (API disabled)
+    # for every request up until whichever lazy call happens to fire
+    # first. Calling it here, unconditionally, at startup (not inside the
+    # try/except below, which returns early when apscheduler isn't
+    # installed) guarantees .env is loaded before the app ever serves a
+    # request.
+    load_env()
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
     except ImportError:

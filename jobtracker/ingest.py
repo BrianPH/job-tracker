@@ -22,6 +22,14 @@ URL, so the text survives the posting going offline — including a thin-content
 failure, which still saves the raw HTML that was too short to extract from,
 in case a human wants to look at it later.
 
+ingest_captured(), near the bottom of this file, is a second, separate entry
+point for the planned browser extension (see
+/workspace/plans/job-tracker-browser-extension.md). It never fetches
+anything itself: the browser has already rendered the page, so the caller
+(the new /api/v1/ingest route) hands it the captured URL/title/HTML/
+innerText/selection directly. Reuses the same title/company detection and
+snapshot-saving as the generic path above, tagged platform="extension".
+
 issue #19 (SSRF hardening): fetch_generic/fetch_with_playwright take a URL
 whose HOST is attacker-controlled (the form accepts any URL), so both are
 hardened via safe_fetch/_validate_fetch_url below -- restricted to
@@ -50,12 +58,13 @@ single-user tool's threat model.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
 import re
 import socket
 from typing import Callable, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 import trafilatura
@@ -506,6 +515,38 @@ def _title_and_company_from_html(raw_html: str, extracted_text: str, url: str) -
     return _clean_title(title, company), company
 
 
+# Query parameters that carry no identity for the vacancy itself -- only
+# click-tracking/campaign metadata appended by whatever link the user
+# followed to reach the page. Stripped so the SAME vacancy visited twice
+# via two differently-tagged links (e.g. a job board's own link vs. a
+# LinkedIn share) still maps to one job_id/lookup result, not two.
+_TRACKING_PARAM_PREFIXES = ("utm_",)
+_TRACKING_PARAMS = {"gclid", "fbclid", "msclkid", "mc_cid", "mc_eid", "igshid", "ref", "referrer"}
+
+
+def normalize_url(url: str) -> str:
+    """Canonical form of a vacancy URL for dedup (job_id) and lookup
+    (/api/v1/jobs/lookup) purposes: lowercased scheme + host (hosts are
+    case-insensitive by spec; the path/query are left as-is otherwise --
+    some servers DO treat path case as significant, see snapshots.py's
+    snapshot_id for the same reasoning), no fragment, and no tracking
+    query parameters. Returns "" unchanged for an empty/unparseable url --
+    callers already treat that as "no URL" (see _job_from_text's
+    "pasted-text" fallback)."""
+    url = (url or "").strip()
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+           if not k.lower().startswith(_TRACKING_PARAM_PREFIXES)
+           and k.lower() not in _TRACKING_PARAMS]
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path,
+                       urlencode(kept), ""))
+
+
 def _job_from_text(url: str, title: str, company: str, description: str, source: str) -> Job:
     return Job(
         title=title,
@@ -513,7 +554,7 @@ def _job_from_text(url: str, title: str, company: str, description: str, source:
         source=source,
         url=url,
         description=description,
-        job_id=Job.make_id("ingest", url),
+        job_id=Job.make_id("ingest", normalize_url(url)),
     )
 
 
@@ -538,7 +579,22 @@ def ingest_url(url: str, paste_text: Optional[str] = None, snapshot_store=None) 
         # normally available even though the text itself wasn't fetched.
         company = _company_from_domain(url) if url else ""
         title = _clean_title(_title_from_html("", paste_text), company)
-        job = _job_from_text(url or "pasted-text", title, company, paste_text, "Pasted")
+        if url:
+            job = _job_from_text(url, title, company, paste_text, "Pasted")
+        else:
+            # No URL to key the dedup id on. Previously fell back to the
+            # literal string "pasted-text", giving EVERY no-URL paste the
+            # same job_id -- harmless while ingested jobs lived only in the
+            # ephemeral ADHOC_JOBS dict (each overwrote the last, and a
+            # restart cleared it anyway), but now that they persist in the
+            # real job store (E0), that collision would silently overwrite
+            # a different vacancy's row on every subsequent no-URL paste.
+            # Hash the pasted text itself instead: identical content still
+            # dedupes (a retried submission upserts the same row), but
+            # different content gets its own id.
+            content_id = hashlib.sha1(paste_text.strip().encode("utf-8")).hexdigest()[:16]
+            job = Job(title=title, company=company, source="Pasted", url="",
+                     description=paste_text, job_id=f"paste:{content_id}")
         store.save(url or job.job_id, job_id=job.job_id, platform="paste",
                   raw_source="", extracted_text=paste_text)
         return job.to_record()
@@ -565,4 +621,71 @@ def ingest_url(url: str, paste_text: Optional[str] = None, snapshot_store=None) 
     job = _job_from_text(url, title, company, extracted, "Ingested")
     store.save(url, job_id=job.job_id, platform="html",
               raw_source=raw_html, extracted_text=extracted)
+    return job.to_record()
+
+
+# --------------------------------------------------------------------------- #
+# Browser extension: ingest from already-captured content, no fetch at all   #
+# --------------------------------------------------------------------------- #
+_SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style)\b[^>]*>.*?</\1>")
+
+
+def _strip_script_and_style(html: str) -> str:
+    """Drops <script>/<style> elements (and their contents) from captured
+    HTML before it's stored or run through trafilatura -- these never
+    contribute vacancy text and routinely carry the largest share of a
+    modern page's bytes (bundled JS), so stripping them here keeps
+    vacancy_snapshots rows small regardless of what size cap the /api/v1
+    route enforces on the way in."""
+    return _SCRIPT_STYLE_RE.sub("", html or "")
+
+
+def ingest_captured(url: str, title: str = "", html: str = "", text: str = "",
+                    selection: str = "", snapshot_store=None) -> dict:
+    """Ingest a vacancy the browser extension already captured from the
+    active tab -- unlike ingest_url(), this never fetches anything itself
+    (the browser already rendered the page, including client-rendered
+    SPAs that defeat ingest_url()'s generic fetch+trafilatura path).
+
+    Vacancy text preference, matching the extension's capture priority
+    (most to least deliberate): `selection` (the user explicitly selected
+    the vacancy text, e.g. to work around an iframe-embedded ATS widget)
+    -> trafilatura run over the captured `html` -> `text` (the tab's
+    `document.body.innerText`, which already skips hidden elements) as
+    the last resort. Raises ThinContentError, same as ingest_url(), when
+    none of the three yields enough text -- the caller (the /api/v1/ingest
+    route) surfaces that as "select the vacancy text and try again"
+    rather than failing silently.
+
+    Title/company detection reuses _title_and_company_from_html -- the
+    SAME metadata-based logic ingest_url()'s generic path uses -- run
+    over the captured html; the captured `title` (document.title, already
+    reflecting any client-side render) is preferred over what that
+    extracts when both are available, since document.title can be more
+    accurate than a static <title> tag for a client-rendered page."""
+    url = (url or "").strip()
+    if not url:
+        raise IngestInputError("A vacancy URL is required.")
+    html = _strip_script_and_style(html or "")
+    store = snapshot_store if snapshot_store is not None else make_snapshot_store()
+
+    trafilatura_text = trafilatura.extract(html, url=url) if html else ""
+    description = (selection or "").strip() or trafilatura_text or (text or "").strip()
+
+    if html:
+        detected_title, company = _title_and_company_from_html(html, description, url)
+    else:
+        detected_title, company = "", _company_from_domain(url)
+
+    title = (title or "").strip()
+    final_title = _clean_title(title, company) if title else detected_title
+
+    if len(description) < MIN_EXTRACTED_CHARS:
+        store.save(url, job_id="", platform="extension-thin",
+                  raw_source=html, extracted_text=description)
+        raise ThinContentError(url, html)
+
+    job = _job_from_text(url, final_title or "Vacancy", company, description, "Extension")
+    store.save(url, job_id=job.job_id, platform="extension",
+              raw_source=html, extracted_text=description)
     return job.to_record()
