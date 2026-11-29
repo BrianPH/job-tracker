@@ -61,7 +61,12 @@ services:
       - ./config:/app/config              # setpoints/profile/companies (editable via UI)
       - ./data:/app/data                  # local-JSON fallback (if DB ever unset)
       - ./applications:/app/applications  # generated CV + letters land here
-      - ./Solliciteren:/app/Solliciteren:ro  # your example letters (writing style)
+      - ./Solliciteren:/app/Solliciteren:ro  # fallback style-example letter (writing
+                                             # style) -- optional since CV/letter
+                                             # upload via /settings/candidate was
+                                             # added; an uploaded letter is saved
+                                             # in the database (or ./data above,
+                                             # on the local-JSON fallback) instead
     ports:
       - "8000:8000"                       # web UI on http://<pi-ip>:8000
     mem_limit: 768m
