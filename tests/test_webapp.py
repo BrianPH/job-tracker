@@ -290,6 +290,25 @@ def main():
         finally:
             webapp._store().update_status("test:1", "New")
 
+        # Same "GENERATION is empty right after a restart" scenario, but
+        # for a job that was already successfully RENDERED before the
+        # restart (not a handoff) -- the .docx files on disk are the only
+        # surviving trace, no status flag or request.json involved.
+        job_test1 = webapp._store().get("test:1")
+        cv_path, letter_path = generator.application_paths(
+            job_test1, generator.load_candidate(), "en", test_out_dir)
+        cv_path.parent.mkdir(parents=True, exist_ok=True)
+        cv_path.write_text("fake cv", encoding="utf-8")
+        letter_path.write_text("fake letter", encoding="utf-8")
+        try:
+            r = client.get("/")
+            assert r.status_code == 200
+            assert f"/applications/{cv_path.relative_to(test_out_dir)}".replace("\\", "/") in r.text
+            print("PASS rendered-files UI survives a restart via .docx files already on disk")
+        finally:
+            cv_path.unlink()
+            letter_path.unlink()
+
         fake_draft = {"state": "draft", "job": {"job_id": "test:1"}, "candidate": {},
                      "analysis": None, "lang": "en", "style_example": "",
                      "result": object()}

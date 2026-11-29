@@ -172,15 +172,43 @@ def _handoff_view(job: Optional[dict]) -> Optional[dict]:
            "request_path": str(path), "files": []}
 
 
+def _rendered_view(job: Optional[dict]) -> Optional[dict]:
+    """Reconstructs a GENERATION-shaped "done" entry from .docx files
+    already on disk, the same "survives a restart via what's already on
+    disk" reasoning as _handoff_view() above -- without this, a job that
+    was successfully rendered before a restart would show no download
+    links at all afterwards, as if it had never been generated.
+
+    Tries both languages, not just generator.detect_language()'s guess:
+    that guess is a simple keyword count over the vacancy text and can
+    disagree with whichever language the job was actually tailored and
+    rendered in -- cheap enough to check both application_paths() given
+    there are only two, and silently guessing wrong here would make an
+    actually-rendered job look ungenerated instead."""
+    if job is None or job.get("status") == generation.HANDOFF_STATUS:
+        return None
+    candidate = generator.load_candidate()
+    for lang in ("nl", "en"):
+        cv_path, letter_path = generator.application_paths(job, candidate, lang, OUTPUT_DIR)
+        if cv_path.is_file() and letter_path.is_file():
+            rel = [str(p.relative_to(OUTPUT_DIR)).replace("\\", "/")
+                  for p in (cv_path, letter_path)]
+            return {"state": "done", "files": rel, "lang": lang}
+    return None
+
+
 def _generation_view(jobs: list) -> dict:
-    """GENERATION, with a synthesized handoff entry added for any job whose
-    status says it's waiting on a human but has no (fresher) in-memory
-    entry -- e.g. right after a restart."""
+    """GENERATION, with a synthesized handoff or done entry added for any
+    job whose on-disk state (status + request.json, or already-rendered
+    .docx files) says otherwise but has no (fresher) in-memory entry --
+    e.g. right after a restart. A "running" or "draft" (reviewed but not
+    yet rendered) generation has no on-disk trace to reconstruct from and
+    is simply lost on restart -- out of scope here, same as before."""
     view = dict(GENERATION)
     for job in jobs:
         job_id = job.get("job_id")
         if job_id and job_id not in view:
-            synthesized = _handoff_view(job)
+            synthesized = _handoff_view(job) or _rendered_view(job)
             if synthesized is not None:
                 view[job_id] = synthesized
     return view
