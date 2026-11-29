@@ -892,6 +892,118 @@ def main():
     assert _empty_candidate_store.get()["style_example"] == saved["style_example"]  # untouched
     print("PASS save-letter rejects a whitespace-only submission without clobbering the saved example")
 
+    # --- /api/v1: token-protected JSON API for the browser extension ----- #
+    os.environ["JOBTRACKER_API_TOKEN"] = "test-token"
+    auth = {"Authorization": "Bearer test-token"}
+    # test:1 accumulates GENERATION/DRAFTS state across every section above
+    # (handoff, review, regenerate, render...) -- start this section from a
+    # clean slate rather than depending on whatever the last one left behind.
+    webapp.GENERATION.pop("test:1", None)
+    webapp.DRAFTS.pop("test:1", None)
+    try:
+        r = client.post("/api/v1/jobs/lookup", json={"url": "https://example.com/1"})
+        assert r.status_code == 403
+        print("PASS /api/v1/jobs/lookup requires the bearer token like every other API route")
+
+        r = client.post("/api/v1/jobs/lookup", json={"url": "https://example.com/1"},
+                        headers=auth)
+        assert r.status_code == 200
+        body = r.json()
+        assert body == {"found": True, "job_id": "test:1", "title": "Bioinformatician",
+                        "company": "GenomeScan", "status": "New", "score": 85}
+        print("PASS lookup finds a scraped job by its exact URL")
+
+        r = client.post("/api/v1/jobs/lookup",
+                        json={"url": "https://example.com/1?utm_source=linkedin&gclid=x"},
+                        headers=auth)
+        assert r.status_code == 200 and r.json()["found"] is True
+        assert r.json()["job_id"] == "test:1"
+        print("PASS lookup matches a scraped job's URL regardless of tracking params")
+
+        r = client.post("/api/v1/jobs/lookup", json={"url": "https://example.com/no-such-job"},
+                        headers=auth)
+        assert r.status_code == 200 and r.json() == {"found": False}
+        print("PASS lookup reports not-found for an untracked URL")
+
+        fake_captured = {"job_id": "ingest:api1", "title": "Platform Engineer",
+                         "company": "ApiCo", "source": "Extension",
+                         "url": "https://apico.example/careers/9", "description": "Build things.",
+                         "location": "", "remote": False, "salary": "", "posted_date": "",
+                         "status": "New", "fit_score": None, "fit_reason": "", "fit_persona": ""}
+        with patch("jobtracker.api.ingest_module.ingest_captured",
+                  lambda url, **kw: fake_captured):
+            r = client.post("/api/v1/ingest",
+                            json={"url": "https://apico.example/careers/9",
+                                  "title": "Platform Engineer", "html": "<html></html>"},
+                            headers=auth)
+        assert r.status_code == 200
+        assert r.json() == {"job_id": "ingest:api1", "title": "Platform Engineer",
+                            "company": "ApiCo", "status": "New"}
+        assert json.loads(store_path.read_text())["ingest:api1"]["source"] == "Extension"
+        print("PASS /api/v1/ingest persists the captured job into the real job store")
+
+        from jobtracker.ingest import IngestInputError, ThinContentError
+        with patch("jobtracker.api.ingest_module.ingest_captured",
+                  lambda url, **kw: (_ for _ in ()).throw(IngestInputError("bad input"))):
+            r = client.post("/api/v1/ingest", json={"url": ""}, headers=auth)
+        assert r.status_code == 400
+        print("PASS /api/v1/ingest maps IngestInputError to 400")
+
+        with patch("jobtracker.api.ingest_module.ingest_captured",
+                  lambda url, **kw: (_ for _ in ()).throw(ThinContentError(url, "<html></html>"))):
+            r = client.post("/api/v1/ingest", json={"url": "https://spa.example/1"}, headers=auth)
+        assert r.status_code == 422
+        print("PASS /api/v1/ingest maps ThinContentError to 422")
+
+        r = client.get("/api/v1/jobs/test:1/generation", headers=auth)
+        assert r.status_code == 200
+        assert r.json() == {"job_id": "test:1", "state": "not_started",
+                            "review_url": "/jobs/test:1/review"}
+        print("PASS generation status for a never-generated job reports not_started")
+
+        with patch("jobtracker.webapp._generate_worker",
+                  lambda job_id, job: webapp.GENERATION.update(
+                      {job_id: {"state": "draft", "files": []}})):
+            r = client.post("/api/v1/jobs/test:1/generate", headers=auth)
+        assert r.status_code == 202
+        assert r.json() == {"job_id": "test:1", "state": "running", "already_running": False}
+        print("PASS /api/v1/jobs/{id}/generate starts generation and returns 202")
+
+        r = client.get("/api/v1/jobs/test:1/generation", headers=auth)
+        assert r.status_code == 200 and r.json()["state"] == "draft"
+        print("PASS /api/v1/jobs/{id}/generation reports the generation state after it finishes")
+
+        webapp.GENERATION["test:1"] = {"state": "running", "files": []}
+        r = client.post("/api/v1/jobs/test:1/generate", headers=auth)
+        assert r.status_code == 202 and r.json()["already_running"] is True
+        print("PASS a second /generate call while one is running reports already_running")
+        webapp.GENERATION.pop("test:1", None)
+        webapp.DRAFTS.pop("test:1", None)
+
+        r = client.post("/api/v1/jobs/no-such-job/generate", headers=auth)
+        assert r.status_code == 404
+        r = client.get("/api/v1/jobs/no-such-job/generation", headers=auth)
+        assert r.status_code == 404
+        print("PASS generate/generation 404 for an unknown job id")
+
+        r = client.post("/api/v1/jobs/test:1/status", json={"status": "Applied"}, headers=auth)
+        assert r.status_code == 200
+        assert json.loads(store_path.read_text())["test:1"]["status"] == "Applied"
+        r = client.post("/api/v1/jobs/test:1/status", json={"status": "New"}, headers=auth)
+        assert r.status_code == 200
+        print("PASS /api/v1/jobs/{id}/status updates the store")
+
+        r = client.post("/api/v1/jobs/test:1/status", json={"status": "NotAStatus"}, headers=auth)
+        assert r.status_code == 400
+        print("PASS /api/v1/jobs/{id}/status rejects a status outside STATUSES")
+
+        r = client.post("/api/v1/jobs/no-such-job/status", json={"status": "Applied"},
+                        headers=auth)
+        assert r.status_code == 404
+        print("PASS /api/v1/jobs/{id}/status 404s for an unknown job id")
+    finally:
+        os.environ.pop("JOBTRACKER_API_TOKEN", None)
+
     print("\nAll webapp tests passed.")
 
 
