@@ -373,20 +373,30 @@ def _persist_ingested_job(record: dict) -> dict:
     return store.get(record["job_id"]) or record
 
 
+def _start_generation(job_id: str, job: dict, background_tasks: BackgroundTasks) -> bool:
+    """Starts generation for `job` in the background unless one is already
+    running for this job_id (returns False, a no-op, in that case).
+    Shared by the HTML /jobs/{id}/generate and /ingest routes AND the
+    JSON /api/v1/jobs/{id}/generate route below, so the three can't drift
+    out of sync with each other."""
+    if GENERATION.get(job_id, {}).get("state") == "running":
+        return False
+    # Drop any stale draft from a PRIOR generation of this job now,
+    # synchronously -- not in the background worker -- so a GET
+    # /jobs/{id}/review in the window before the worker finishes can't
+    # still serve (or Render) a superseded draft.
+    DRAFTS.pop(job_id, None)
+    GENERATION[job_id] = {"state": "running", "files": []}
+    background_tasks.add_task(_generate_worker, job_id, job)
+    return True
+
+
 @app.post("/jobs/{job_id}/generate")
 def generate(job_id: str, background_tasks: BackgroundTasks):
     job = _get_job(job_id)
     if job is None:
         return RedirectResponse("/", status_code=303)
-    current = GENERATION.get(job_id, {})
-    if current.get("state") != "running":
-        # Drop any stale draft from a PRIOR generation of this job now,
-        # synchronously -- not in the background worker -- so a GET
-        # /jobs/{id}/review in the window before the worker finishes can't
-        # still serve (or Render) a superseded draft.
-        DRAFTS.pop(job_id, None)
-        GENERATION[job_id] = {"state": "running", "files": []}
-        background_tasks.add_task(_generate_worker, job_id, job)
+    _start_generation(job_id, job, background_tasks)
     return RedirectResponse(_redirect_target(job_id), status_code=303)
 
 
@@ -601,11 +611,7 @@ def ingest_submit(background_tasks: BackgroundTasks,
 
     job = _persist_ingested_job(job)
     job_id = job["job_id"]
-    current = GENERATION.get(job_id, {})
-    if current.get("state") != "running":
-        DRAFTS.pop(job_id, None)  # same stale-draft guard as generate(), above
-        GENERATION[job_id] = {"state": "running", "files": []}
-        background_tasks.add_task(_generate_worker, job_id, job)
+    _start_generation(job_id, job, background_tasks)
     return RedirectResponse(f"/ingest?job_id={job_id}", status_code=303)
 
 
