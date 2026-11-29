@@ -381,6 +381,33 @@ def test_ingest_pasted_text_without_url_has_no_company():
     print("PASS test_ingest_pasted_text_without_url_has_no_company")
 
 
+def test_ingest_pasted_text_without_url_gets_a_distinct_id_per_paste():
+    # Regression test: a no-URL paste used to always job_id =
+    # make_id("ingest", "pasted-text") -- the SAME id for every such
+    # paste. Harmless while ingested jobs lived only in the ephemeral
+    # ADHOC_JOBS dict (each one overwrote the last in memory, cleared on
+    # restart anyway), but now that ingest_submit()/_persist_ingested_job
+    # persist into the real job store, that collision would silently
+    # overwrite a DIFFERENT vacancy's row on every subsequent paste.
+    job_a = ingest_url("", paste_text="First vacancy text, about role A.",
+                       snapshot_store=FakeSnapshotStore())
+    job_b = ingest_url("", paste_text="Second vacancy text, about role B.",
+                       snapshot_store=FakeSnapshotStore())
+    assert job_a["job_id"] != job_b["job_id"]
+    print("PASS test_ingest_pasted_text_without_url_gets_a_distinct_id_per_paste")
+
+
+def test_ingest_pasted_text_without_url_is_idempotent_on_identical_text():
+    # Same pasted text resubmitted (e.g. a retried form submission) should
+    # upsert the SAME row rather than creating a new one each time.
+    job_a = ingest_url("", paste_text="Identical vacancy text.",
+                       snapshot_store=FakeSnapshotStore())
+    job_b = ingest_url("", paste_text="Identical vacancy text.",
+                       snapshot_store=FakeSnapshotStore())
+    assert job_a["job_id"] == job_b["job_id"]
+    print("PASS test_ingest_pasted_text_without_url_is_idempotent_on_identical_text")
+
+
 # --------------------------------------------------------------------------- #
 # ingest_captured(): browser extension, no fetch at all (job-tracker browser  #
 # extension plan, E0)                                                        #
@@ -872,6 +899,8 @@ if __name__ == "__main__":
     test_ingest_requires_url_or_paste()
     test_ingest_pasted_text_fills_company_and_title_from_url()
     test_ingest_pasted_text_without_url_has_no_company()
+    test_ingest_pasted_text_without_url_gets_a_distinct_id_per_paste()
+    test_ingest_pasted_text_without_url_is_idempotent_on_identical_text()
     test_ingest_captured_extracts_from_html_with_no_network_call()
     test_ingest_captured_prefers_captured_document_title_over_html_title()
     test_ingest_captured_selection_takes_precedence_over_html_and_text()

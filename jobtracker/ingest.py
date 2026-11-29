@@ -58,6 +58,7 @@ single-user tool's threat model.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
 import re
@@ -578,7 +579,22 @@ def ingest_url(url: str, paste_text: Optional[str] = None, snapshot_store=None) 
         # normally available even though the text itself wasn't fetched.
         company = _company_from_domain(url) if url else ""
         title = _clean_title(_title_from_html("", paste_text), company)
-        job = _job_from_text(url or "pasted-text", title, company, paste_text, "Pasted")
+        if url:
+            job = _job_from_text(url, title, company, paste_text, "Pasted")
+        else:
+            # No URL to key the dedup id on. Previously fell back to the
+            # literal string "pasted-text", giving EVERY no-URL paste the
+            # same job_id -- harmless while ingested jobs lived only in the
+            # ephemeral ADHOC_JOBS dict (each overwrote the last, and a
+            # restart cleared it anyway), but now that they persist in the
+            # real job store (E0), that collision would silently overwrite
+            # a different vacancy's row on every subsequent no-URL paste.
+            # Hash the pasted text itself instead: identical content still
+            # dedupes (a retried submission upserts the same row), but
+            # different content gets its own id.
+            content_id = hashlib.sha1(paste_text.strip().encode("utf-8")).hexdigest()[:16]
+            job = Job(title=title, company=company, source="Pasted", url="",
+                     description=paste_text, job_id=f"paste:{content_id}")
         store.save(url or job.job_id, job_id=job.job_id, platform="paste",
                   raw_source="", extracted_text=paste_text)
         return job.to_record()
