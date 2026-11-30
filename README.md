@@ -103,12 +103,11 @@ filters/buttons are full-width touch targets.
 
 ## JSON API (`/api/v1`) for the browser extension
 
-A separate, token-protected JSON API is being built to support a planned
-Chrome side-panel extension (the extension itself is not part of this
-repository yet). Unlike the HTML pages above, which have no
-authentication at all, this API can trigger paid Anthropic API calls
-programmatically. For that reason, every route under `/api/v1` requires a
-bearer token:
+A separate, token-protected JSON API supports a Chrome side-panel
+extension (`extension/`, see below). Unlike the HTML pages above, which
+have no authentication at all, this API can trigger paid Anthropic API
+calls programmatically. For that reason, every route under `/api/v1`
+requires a bearer token:
 
 ```bash
 # .env
@@ -123,6 +122,31 @@ With no `JOBTRACKER_API_TOKEN` set, every `/api/v1` route returns `403` —
 the API is off by default, not silently open. CORS is not enabled on this
 app, so no other website open in the same browser can call this API even
 if it somehow obtained the token.
+
+## Browser extension (`extension/`, in progress)
+
+A Chrome (Manifest V3) side-panel extension that reads the vacancy
+directly from the browser tab the user is viewing. This handles
+client-rendered careers pages (for example Workday, SuccessFactors, or
+LUMC-style single-page applications) without any server-side fetch.
+Scope: Chrome only, home-LAN access only, and the `activeTab` permission
+model (the extension can read a tab only after the user clicks its
+toolbar icon on that tab).
+
+**Current state (E1 spike):** the extension captures the active tab's
+URL, title, `outerHTML`, `innerText`, and any text selection, and shows
+their lengths in the panel. It does not call `/api/v1` yet — that is the
+next milestone (E2).
+
+**Install (developer mode, Chrome/Chromium/Brave):**
+1. Go to `chrome://extensions`, enable **Developer mode**.
+2. **Load unpacked** → select the `extension/` folder.
+3. Click the extension's toolbar icon on any page to open the side panel,
+   then **Capture active tab**.
+
+`activeTab` is granted for whichever tab was active when you clicked the
+icon — switching tabs while the panel stays open requires clicking the
+icon again on the new tab before capturing it.
 
 ## CV / motivation-letter generation
 

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Job Tracker</title>
+<style>
+  body {
+    font: 13px/1.4 system-ui, sans-serif;
+    margin: 0;
+    padding: 12px;
+    color: #1a1a1a;
+  }
+  h1 {
+    font-size: 14px;
+    margin: 0 0 12px;
+  }
+  button {
+    font: inherit;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  dl {
+    margin: 12px 0 0;
+    font-size: 12px;
+  }
+  dt {
+    font-weight: 600;
+    margin-top: 6px;
+  }
+  dd {
+    margin: 0 0 0 0;
+    word-break: break-all;
+    color: #444;
+  }
+  #error {
+    color: #b00020;
+    margin-top: 8px;
+    display: none;
+  }
+</style>
+</head>
+<body>
+  <h1>Job Tracker -- capture spike (E1)</h1>
+  <button id="capture">Capture active tab</button>
+  <div id="error"></div>
+  <dl id="result" hidden>
+    <dt>URL</dt><dd id="url"></dd>
+    <dt>Title</dt><dd id="title"></dd>
+    <dt>outerHTML length</dt><dd id="html-len"></dd>
+    <dt>innerText length</dt><dd id="text-len"></dd>
+    <dt>Selection length</dt><dd id="selection-len"></dd>
+  </dl>
+  <script src="sidepanel.js"></script>
+</body>
+</html>
