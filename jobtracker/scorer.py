@@ -36,7 +36,7 @@ ANTHROPIC_MAX_TOKENS_EXTRACT = 512
 # every bullet in BOTH nl and en, so a resume with a handful of roles and
 # bullets each routinely needs more than 2048 tokens, truncating a
 # genuinely complete reply instead of only catching runaway ones. Matches
-# generation.py's TAILOR_MAX_TOKENS, the project's existing budget for a
+# tailor.py's TAILOR_MAX_TOKENS, the project's existing budget for a
 # comparably-sized structured Sonnet reply.
 ANTHROPIC_MAX_TOKENS_WRITE = 8192
 
@@ -204,13 +204,18 @@ def make_caller(json_format: bool = True, temperature: float = 0,
                 backend_env: str = "LLM_BACKEND") -> Optional[Caller]:
     """Pick a backend from env. Default: local Ollama.
 
-    json_format=False returns a plain-text caller (used by the CV/letter generator),
-    which also means a longer Anthropic model/max_tokens pair (ANTHROPIC_MODEL_WRITE)
-    instead of the short structured-reply pair used for scoring (ANTHROPIC_MODEL_EXTRACT).
+    json_format=False returns a plain-text caller -- used by the resume ->
+    candidate.yaml draft path (import_candidate.py and webapp.py's
+    /settings/candidate upload), NOT by CV/letter generation itself (that
+    always goes through tailor.py's own Claude API pipeline, independent
+    of this module). json_format=False also means a longer Anthropic
+    model/max_tokens pair (ANTHROPIC_MODEL_WRITE/ANTHROPIC_MAX_TOKENS_WRITE)
+    instead of the short structured-reply pair used for scoring
+    (ANTHROPIC_MODEL_EXTRACT/ANTHROPIC_MAX_TOKENS_EXTRACT).
 
     backend_env lets callers pick a different backend independently of scoring's
-    LLM_BACKEND -- the generator uses GENERATOR_BACKEND so switching it to Anthropic
-    doesn't also move job scoring off the free local Ollama backend.
+    LLM_BACKEND -- the resume-draft path uses GENERATOR_BACKEND so switching it
+    to Anthropic doesn't also move job scoring off the free local Ollama backend.
     """
     backend = os.getenv(backend_env, "ollama").lower()
     if backend == "ollama":
