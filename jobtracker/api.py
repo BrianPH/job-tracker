@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 import secrets
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -176,18 +176,31 @@ def ingest_endpoint(payload: IngestRequest) -> dict:
 # --------------------------------------------------------------------------- #
 # generate + poll                                                             #
 # --------------------------------------------------------------------------- #
+class GenerateRequest(BaseModel):
+    # None (the default/omitted body) keeps generation.generate_or_handoff's
+    # own model-guessed language, same as every pre-E3 caller -- an
+    # explicit "nl"/"en" overrides it. The Literal rejects anything else
+    # with a 422 before this ever reaches generate_or_handoff, which
+    # trusts its `language` argument without re-validating it.
+    language: Optional[Literal["nl", "en"]] = None
+    # Free text, capped at ~300 chars per the plan's request-limit note
+    # (job-tracker-browser-extension.md, E3) -- short style/emphasis
+    # guidance, not another vacancy-text-sized field. See
+    # tailor.tailor_application's docstring for why this can't add facts.
+    instructions: str = Field(default="", max_length=300)
+
+
 @router.post("/jobs/{job_id}/generate", status_code=202)
-def generate_endpoint(job_id: str, background_tasks: BackgroundTasks) -> dict:
-    # `language`/`instructions` are part of the overall API design
-    # (job-tracker-browser-extension.md section 3.1) but wiring them into
-    # the tailor prompt is milestone E3, not E0 -- deliberately not
-    # accepted as request fields here yet, rather than taking them and
-    # silently ignoring them.
+def generate_endpoint(job_id: str, background_tasks: BackgroundTasks,
+                      payload: Optional[GenerateRequest] = None) -> dict:
     from . import webapp
+    payload = payload or GenerateRequest()
     job = webapp._get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Unknown job id.")
-    started = webapp._start_generation(job_id, job, background_tasks)
+    started = webapp._start_generation(job_id, job, background_tasks,
+                                       language=payload.language,
+                                       instructions=payload.instructions)
     return {"job_id": job_id, "state": "running", "already_running": not started}
 
 
