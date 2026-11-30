@@ -111,7 +111,11 @@ def test_every_api_v1_route_requires_the_token():
         ("post", "/api/v1/jobs/x/status"),
     ]
     for method, path in routes:
-        r = getattr(client, method)(path, json={})
+        # httpx.Client.get() has no `json` kwarg at all (only post/put/
+        # patch do) -- passing one unconditionally raised TypeError for
+        # the two GET routes instead of exercising them.
+        kwargs = {"json": {}} if method == "post" else {}
+        r = getattr(client, method)(path, **kwargs)
         assert r.status_code == 403, f"{method.upper()} {path} did not 403 without a token"
     print("PASS every /api/v1 route 403s without a configured token")
 
