@@ -138,11 +138,18 @@ is already tracked (with status and score) or offers **Opslaan**
 ("save") and **Opslaan + genereren** ("save and generate"). Both offer
 an optional language choice (auto/Dutch/English) and a short free-text
 instructions field, for example "emphasise the Python pipeline work".
-The instructions field only steers style and emphasis: it cannot add a
-fact the CV or letter would otherwise lack, since the server's existing
-fact-grounding check on the review page applies to every generation the
-same way, instructions or not. Generation polls the server and then
-shows a link to the review page, a handoff reason, or download links
+The instructions field is meant for style and emphasis guidance only,
+not new facts, and the prompt tells the model so explicitly. The
+review page's existing fact-grounding check
+(`generation_schema.ground_tailor_result`) runs the same way whether
+or not instructions were given — instructions get no special
+exemption from it. That check is advisory, not a guarantee: it flags
+likely-invented capitalized names/companies and years as non-blocking
+warnings, but it does not catch every kind of invented claim. Always
+read the generated text before rendering, with or without
+instructions.
+Generation polls the server and then shows a link to the review page,
+a handoff reason, or download links
 for the rendered CV/letter, depending on the outcome.
 
 **Install (developer mode, Chrome/Chromium/Brave):**

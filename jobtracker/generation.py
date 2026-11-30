@@ -168,7 +168,14 @@ def generate_or_handoff(job: dict, candidate: Optional[dict] = None,
 
     `instructions` is passed straight through to run_tailor_pipeline;
     see tailor.tailor_application's docstring for why it cannot add new
-    facts."""
+    facts. Not persisted anywhere (not in the draft, not in
+    request.json): a job that goes to JSON handoff loses the
+    instructions for that attempt, and the review page's Regenerate
+    (which re-runs tailor_application directly, not through this
+    function) does not re-apply them either. Out of scope for E3 --
+    both are plain re-tries of the SAME attempt, not a new one, so
+    losing instructions there is a narrower gap than dropping them on
+    a fresh generate call would be."""
     candidate = candidate if candidate is not None else generator.load_candidate()
     job_id = job.get("job_id", "")
     lang_guess = language or generator.detect_language(

@@ -194,7 +194,8 @@ class GenerateRequest(BaseModel):
 def generate_endpoint(job_id: str, background_tasks: BackgroundTasks,
                       payload: Optional[GenerateRequest] = None) -> dict:
     from . import webapp
-    payload = payload or GenerateRequest()
+    if payload is None:
+        payload = GenerateRequest()
     job = webapp._get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Unknown job id.")
