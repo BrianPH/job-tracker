@@ -29,7 +29,13 @@ chrome.action.onClicked.addListener((tab) => {
   // now, though, so tell the (possibly already-open) panel to recapture
   // -- this is what makes "click the icon again on the new tab" actually
   // work, not just the first-open case.
-  chrome.runtime.sendMessage({ type: "jobtracker-recapture" }).catch(() => {
+  //
+  // windowId is included because chrome.runtime.sendMessage reaches
+  // every extension page, not just the side panel in THIS window -- a
+  // click in window A would otherwise also make a panel open in window B
+  // try to recapture a tab it was never granted activeTab for.
+  // sidepanel.js checks this against its own window before acting.
+  chrome.runtime.sendMessage({ type: "jobtracker-recapture", windowId: tab.windowId }).catch(() => {
     // No receiver yet (panel's first open, still loading its own
     // init()) -- harmless, that initial load already covers it.
   });

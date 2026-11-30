@@ -39,11 +39,14 @@ function normalizeServerUrl(raw) {
 }
 
 async function ensureHostPermission(originPattern) {
-  const already = await chrome.permissions.contains({ origins: [originPattern] });
-  if (already) return true;
-  // Must be called within a user gesture (this function is only ever
-  // invoked synchronously from a button click handler below) -- Chrome
-  // silently refuses permissions.request() otherwise.
+  // chrome.permissions.request() must run within the click handler's
+  // transient-activation window to avoid a silent refusal -- an
+  // `await chrome.permissions.contains(...)` before it (even just to
+  // skip the prompt when already granted) risks consuming that window
+  // first. request() itself already resolves true with no prompt when
+  // the permission is already granted, so there is no need for a
+  // separate contains() pre-check at all: call it directly, as the
+  // very first thing this function does.
   return chrome.permissions.request({ origins: [originPattern] });
 }
 

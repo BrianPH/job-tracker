@@ -6,6 +6,16 @@
 // panel opens (init() runs on load), since activeTab only covers the tab
 // that was active at the moment the toolbar icon was clicked, and the
 // panel itself has no way to know in advance which tab that will be.
+//
+// Rapid toolbar-icon clicks (each one fires a fresh init(), see the
+// recapture listener below) can leave an OLDER init()'s async
+// continuation resolving after a NEWER one already repainted the view --
+// without a guard, the stale one can re-render over the fresh view or
+// start a second, orphaned poll interval nothing ever clears. `currentRun`
+// is a monotonic counter; every async flow (init, runGenerate, save,
+// pollGeneration) captures it into a local `run` at the point the user
+// gesture started and checks `isStaleRun(run)` before each DOM/timer
+// mutation, bailing out silently if a newer run has since started.
 
 const VIEWS = [
   "not-connected", "loading", "capture-error", "not-tracked", "tracked",
@@ -13,7 +23,12 @@ const VIEWS = [
 ];
 
 let pollTimer = null;
-let session = { config: null, captured: null, jobId: null };
+let currentRun = 0;
+let session = { config: null, captured: null, jobId: null, job: null };
+
+function isStaleRun(run) {
+  return run !== currentRun;
+}
 
 function showView(name) {
   for (const v of VIEWS) {
@@ -54,7 +69,14 @@ async function apiFetch(path, options = {}) {
     } catch {
       // body wasn't JSON (or was empty) -- fall through with no detail
     }
-    throw new Error(detail || `${res.status} ${res.statusText}`);
+    const err = new Error(detail || `${res.status} ${res.statusText}`);
+    // Set whenever a response actually came back, however unsuccessful
+    // (403 bad token, 400 bad input, 422 thin content, ...) -- callers
+    // use this to tell "the server said no, for an actionable reason"
+    // apart from a real connectivity failure (fetch() rejecting before
+    // any response exists, where err.status stays undefined).
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -113,21 +135,23 @@ async function captureActiveTab() {
 
 // --- rendering per generation state ------------------------------------- //
 
-function renderGeneration(gen) {
+function renderGeneration(gen, run) {
+  if (isStaleRun(run)) return;
   stopPolling();
   switch (gen.state) {
     case "not_started":
-      renderTracked();
+      renderTracked(run);
       break;
     case "running":
       showView("generating");
-      pollTimer = setInterval(pollGeneration, 3000);
+      pollTimer = setInterval(() => pollGeneration(run), 3000);
       break;
     case "draft":
       showView("draft");
       document.getElementById("open-review").onclick = () => {
         chrome.tabs.create({ url: `${session.config.serverUrl}${gen.review_url}` });
       };
+      document.getElementById("open-in-tracker-5").onclick = () => openInJobTracker(session.jobId);
       break;
     case "handoff":
       document.getElementById("handoff-reason").textContent =
@@ -162,19 +186,30 @@ function renderGeneration(gen) {
   }
 }
 
-async function pollGeneration() {
+async function pollGeneration(run) {
+  if (isStaleRun(run)) {
+    stopPolling();
+    return;
+  }
+  let gen;
   try {
-    const gen = await fetchGeneration(session.jobId);
-    if (gen.state !== "running") {
-      renderGeneration(gen);
-    }
+    gen = await fetchGeneration(session.jobId);
   } catch {
     // Transient network blip -- keep polling rather than surfacing every
     // single failed tick as an error.
+    return;
+  }
+  if (isStaleRun(run)) {
+    stopPolling();
+    return;
+  }
+  if (gen.state !== "running") {
+    renderGeneration(gen, run);
   }
 }
 
-function renderTracked() {
+function renderTracked(run) {
+  if (isStaleRun(run)) return;
   const job = session.job;
   document.getElementById("tr-title").textContent = job.title || "(no title)";
   document.getElementById("tr-company").textContent = job.company || "";
@@ -182,67 +217,88 @@ function renderTracked() {
   document.getElementById("tr-score").textContent =
     job.score === null || job.score === undefined ? "–" : job.score;
   showView("tracked");
-  document.getElementById("generate").onclick = () => runGenerate(session.jobId);
+  document.getElementById("generate").onclick = () => runGenerate(session.jobId, run);
   document.getElementById("open-in-tracker-1").onclick = () => openInJobTracker(session.jobId);
 }
 
-async function runGenerate(jobId) {
+async function runGenerate(jobId, run) {
+  if (isStaleRun(run)) return;
   showView("generating");
   try {
     await startGenerate(jobId);
   } catch (err) {
-    showNetworkError(err);
+    if (isStaleRun(run)) return;
+    showApiError(err);
     return;
   }
-  pollTimer = setInterval(pollGeneration, 3000);
+  if (isStaleRun(run)) return;
+  pollTimer = setInterval(() => pollGeneration(run), 3000);
 }
 
 // --- not-tracked (save) flow --------------------------------------------- //
 
-function renderNotTracked() {
+function renderNotTracked(run) {
+  if (isStaleRun(run)) return;
   document.getElementById("nt-title").textContent = session.captured.title || "(no title)";
   document.getElementById("nt-url").textContent = session.captured.url;
   showView("not-tracked");
-  document.getElementById("save-only").onclick = () => save(false);
-  document.getElementById("save-and-generate").onclick = () => save(true);
+  document.getElementById("save-only").onclick = () => save(false, run);
+  document.getElementById("save-and-generate").onclick = () => save(true, run);
 }
 
-async function save(andGenerate) {
+async function save(andGenerate, run) {
+  if (isStaleRun(run)) return;
   showView("loading");
   let job;
   try {
     job = await ingest(session.captured);
   } catch (err) {
-    showNetworkError(err);
+    if (isStaleRun(run)) return;
+    showApiError(err);
     return;
   }
+  if (isStaleRun(run)) return;
   session.jobId = job.job_id;
   session.job = { ...job, score: null };
   if (andGenerate) {
-    await runGenerate(session.jobId);
+    await runGenerate(session.jobId, run);
   } else {
     try {
-      renderGeneration(await fetchGeneration(session.jobId));
+      const gen = await fetchGeneration(session.jobId);
+      if (isStaleRun(run)) return;
+      renderGeneration(gen, run);
     } catch (err) {
-      showNetworkError(err);
+      if (isStaleRun(run)) return;
+      showApiError(err);
     }
   }
 }
 
 // --- errors --------------------------------------------------------------- //
 
-function showNetworkError(err) {
+function showApiError(err) {
   stopPolling();
-  document.getElementById("network-error-message").textContent =
-    "Could not reach Job Tracker: " + err.message;
+  // err.status is only set in apiFetch() when a response actually came
+  // back (see there) -- a non-2xx status from the server (403 bad
+  // token, 400 bad input, 422 "could not extract enough vacancy text,
+  // select the text and try again") is a different, actionable kind of
+  // failure from fetch() itself rejecting (DNS, connection refused, the
+  // configured origin was never granted permission, ...), and framing
+  // the server's own actionable answer as "could not reach" would bury
+  // the one piece of information the user needs (e.g. "select the
+  // vacancy text" for a thin-content 422).
+  const prefix = err.status ? "" : "Could not reach Job Tracker: ";
+  document.getElementById("network-error-message").textContent = prefix + err.message;
   showView("network-error");
 }
 
 // --- init ------------------------------------------------------------------ //
 
 async function init() {
+  const run = ++currentRun;
   stopPolling();
   const { serverUrl, apiToken } = await chrome.storage.local.get(["serverUrl", "apiToken"]);
+  if (isStaleRun(run)) return;
   if (!serverUrl || !apiToken) {
     showView("not-connected");
     return;
@@ -250,25 +306,33 @@ async function init() {
   session.config = { serverUrl, apiToken };
 
   showView("loading");
+  let captured;
   try {
-    session.captured = await captureActiveTab();
+    captured = await captureActiveTab();
   } catch (err) {
+    if (isStaleRun(run)) return;
     document.getElementById("capture-error-message").textContent = err.message;
     showView("capture-error");
     return;
   }
+  if (isStaleRun(run)) return;
+  session.captured = captured;
 
   try {
     const found = await lookup(session.captured.url);
+    if (isStaleRun(run)) return;
     if (found.found) {
       session.jobId = found.job_id;
       session.job = found;
-      renderGeneration(await fetchGeneration(session.jobId));
+      const gen = await fetchGeneration(session.jobId);
+      if (isStaleRun(run)) return;
+      renderGeneration(gen, run);
     } else {
-      renderNotTracked();
+      renderNotTracked(run);
     }
   } catch (err) {
-    showNetworkError(err);
+    if (isStaleRun(run)) return;
+    showApiError(err);
   }
 }
 
@@ -280,14 +344,28 @@ document.getElementById("open-settings-2").addEventListener("click", (e) => {
 document.getElementById("retry-capture").addEventListener("click", init);
 document.getElementById("retry-network").addEventListener("click", init);
 
+// This panel instance's own window -- used below to ignore a recapture
+// broadcast meant for a side panel open in a DIFFERENT window. Resolved
+// eagerly (not lazily inside the listener) so it is very unlikely to
+// still be unset by the time the first message could possibly arrive;
+// `myWindowId === null` is treated as "not resolved yet" and fails open
+// (still recaptures) rather than silently dropping the very first click.
+let myWindowId = null;
+chrome.windows.getCurrent().then((w) => { myWindowId = w.id; });
+
 // Sent by background.js on every toolbar-icon click, including when the
 // panel is already open (sidePanel.open() no-ops then, so this message
 // is the only signal that the user wants to re-capture -- e.g. after
-// switching tabs while the panel stayed open).
+// switching tabs while the panel stayed open). Side panels are per-window,
+// but chrome.runtime.sendMessage reaches every extension page regardless
+// of window -- without the windowId check, clicking the icon in window A
+// would also make a panel open in window B try to recapture a tab it has
+// no activeTab grant for, and fail with a capture error for no reason
+// visible to whoever is looking at window B.
 chrome.runtime.onMessage.addListener((message) => {
-  if (message?.type === "jobtracker-recapture") {
-    init();
-  }
+  if (message?.type !== "jobtracker-recapture") return;
+  if (myWindowId !== null && message.windowId !== myWindowId) return;
+  init();
 });
 
 init();
