@@ -356,11 +356,12 @@ def _redirect_target(job_id: str) -> str:
     return "/"
 
 
-def _generate_worker(job_id: str, job: dict):
+def _generate_worker(job_id: str, job: dict, language: Optional[str] = None,
+                     instructions: str = ""):
     try:
         result = generation.generate_or_handoff(
             job, out_dir=OUTPUT_DIR, set_status=_set_status_fn(job_id),
-            record_store=_record_store())
+            record_store=_record_store(), language=language, instructions=instructions)
     except Exception as e:  # noqa: BLE001
         GENERATION[job_id] = {"state": "error", "error": str(e), "files": []}
         return
@@ -392,12 +393,15 @@ def _persist_ingested_job(record: dict) -> dict:
     return store.get(record["job_id"]) or record
 
 
-def _start_generation(job_id: str, job: dict, background_tasks: BackgroundTasks) -> bool:
+def _start_generation(job_id: str, job: dict, background_tasks: BackgroundTasks,
+                      language: Optional[str] = None, instructions: str = "") -> bool:
     """Starts generation for `job` in the background unless one is already
     running for this job_id (returns False, a no-op, in that case).
     Shared by the HTML /jobs/{id}/generate and /ingest routes AND the
     JSON /api/v1/jobs/{id}/generate route below, so the three can't drift
-    out of sync with each other."""
+    out of sync with each other. `language`/`instructions` (E3) are only
+    ever passed by the JSON route today -- the HTML routes call this with
+    neither, same as before E3."""
     if GENERATION.get(job_id, {}).get("state") == "running":
         return False
     # Drop any stale draft from a PRIOR generation of this job now,
@@ -406,7 +410,7 @@ def _start_generation(job_id: str, job: dict, background_tasks: BackgroundTasks)
     # still serve (or Render) a superseded draft.
     DRAFTS.pop(job_id, None)
     GENERATION[job_id] = {"state": "running", "files": []}
-    background_tasks.add_task(_generate_worker, job_id, job)
+    background_tasks.add_task(_generate_worker, job_id, job, language, instructions)
     return True
 
 

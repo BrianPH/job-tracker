@@ -212,7 +212,7 @@ def main():
                "fit_reason": "", "fit_persona": ""}
     with patch("jobtracker.webapp.ingest_url", lambda url, paste_text=None: fake_job), \
          patch("jobtracker.webapp._generate_worker",
-              lambda job_id, job: webapp.GENERATION.update(
+              lambda job_id, job, language=None, instructions="": webapp.GENERATION.update(
                   {job_id: {"state": "done", "files": [], "llm_used": False, "lang": "en"}})):
         r = client.post("/ingest", data={"url": "https://acme.example/careers/1",
                                          "paste_text": ""}, follow_redirects=True)
@@ -994,12 +994,41 @@ def main():
         print("PASS generation status for a never-generated job reports not_started")
 
         with patch("jobtracker.webapp._generate_worker",
-                  lambda job_id, job: webapp.GENERATION.update(
+                  lambda job_id, job, language=None, instructions="": webapp.GENERATION.update(
                       {job_id: {"state": "draft", "files": []}})):
             r = client.post("/api/v1/jobs/test:1/generate", headers=auth)
         assert r.status_code == 202
         assert r.json() == {"job_id": "test:1", "state": "running", "already_running": False}
         print("PASS /api/v1/jobs/{id}/generate starts generation and returns 202")
+        webapp.GENERATION.pop("test:1", None)
+        webapp.DRAFTS.pop("test:1", None)
+
+        # --- E3: language override + instructions passed through to the
+        # background worker, not silently dropped by the route. ---------- #
+        captured_worker_args = []
+
+        def _fake_worker(job_id, job, language=None, instructions=""):
+            captured_worker_args.append((language, instructions))
+            webapp.GENERATION[job_id] = {"state": "draft", "files": []}
+
+        with patch("jobtracker.webapp._generate_worker", _fake_worker):
+            r = client.post("/api/v1/jobs/test:1/generate",
+                            json={"language": "nl", "instructions": "Keep it short."},
+                            headers=auth)
+        assert r.status_code == 202
+        assert captured_worker_args == [("nl", "Keep it short.")]
+        print("PASS /api/v1/jobs/{id}/generate passes language/instructions to the worker")
+        webapp.GENERATION.pop("test:1", None)
+        webapp.DRAFTS.pop("test:1", None)
+
+        r = client.post("/api/v1/jobs/test:1/generate", json={"language": "fr"}, headers=auth)
+        assert r.status_code == 422
+        print("PASS /api/v1/jobs/{id}/generate rejects a language outside nl/en")
+
+        r = client.post("/api/v1/jobs/test:1/generate",
+                        json={"instructions": "x" * 301}, headers=auth)
+        assert r.status_code == 422
+        print("PASS /api/v1/jobs/{id}/generate rejects instructions over 300 chars")
 
         r = client.get("/api/v1/jobs/test:1/generation", headers=auth)
         assert r.status_code == 200 and r.json()["state"] == "draft"

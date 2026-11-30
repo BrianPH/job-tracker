@@ -113,6 +113,16 @@ def _good_tailor_result():
     )
 
 
+def _prompt_text(kwargs: dict) -> str:
+    """Same helper as tests/test_tailor.py: tailor_application's user
+    content is a list of two text blocks (facts + vacancy); join both
+    back into one string for a plain "is X in the prompt" check."""
+    content = kwargs["messages"][0]["content"]
+    if isinstance(content, str):
+        return content
+    return "\n".join(block["text"] for block in content)
+
+
 def _with_tmp_out(fn):
     out = Path(tempfile.mkdtemp(prefix="jt_handoff_"))
     try:
@@ -139,6 +149,58 @@ def test_generate_or_handoff_produces_a_draft_on_success():
         assert statuses == []  # status untouched on success
         assert not any(out.iterdir())  # nothing written to disk yet
         print("PASS test_generate_or_handoff_produces_a_draft_on_success")
+    _with_tmp_out(run)
+
+
+# --------------------------------------------------------------------------- #
+# generate_or_handoff: E3 language override + instructions                   #
+# --------------------------------------------------------------------------- #
+def test_generate_or_handoff_language_override_overrides_the_model_guess():
+    def run(out):
+        # The model's own AnalysisResult guesses "nl"; the explicit
+        # override must win -- applied by overwriting analysis.language
+        # after analyse_vacancy returns (see generate_or_handoff's
+        # docstring), so every downstream read of it (style_example,
+        # tailor_application's language name/system prompt, the
+        # returned "lang") reflects "en", not the model's guess.
+        analysis = AnalysisResult(language="nl", requirements=["Python"])
+        tailor_result = _good_tailor_result()
+        client = _QueuedClient([_FakeResponse(analysis), _FakeResponse(tailor_result)])
+        result = generate_or_handoff(JOB, candidate=CANDIDATE, out_dir=out, client=client,
+                                     language="en")
+        assert result["state"] == "draft"
+        assert result["analysis"].language == "en"
+        assert result["lang"] == "en"
+        tailor_prompt = _prompt_text(client.messages.captured[1])
+        assert "in English" in tailor_prompt
+        print("PASS test_generate_or_handoff_language_override_overrides_the_model_guess")
+    _with_tmp_out(run)
+
+
+def test_generate_or_handoff_without_language_keeps_the_model_guess():
+    def run(out):
+        analysis = AnalysisResult(language="nl", requirements=["Python"])
+        tailor_result = _good_tailor_result()
+        client = _QueuedClient([_FakeResponse(analysis), _FakeResponse(tailor_result)])
+        result = generate_or_handoff(JOB, candidate=CANDIDATE, out_dir=out, client=client)
+        assert result["analysis"].language == "nl"
+        assert result["lang"] == "nl"
+        tailor_prompt = _prompt_text(client.messages.captured[1])
+        assert "in Dutch" in tailor_prompt
+        print("PASS test_generate_or_handoff_without_language_keeps_the_model_guess")
+    _with_tmp_out(run)
+
+
+def test_generate_or_handoff_passes_instructions_to_the_tailor_call():
+    def run(out):
+        analysis = AnalysisResult(language="en", requirements=["Python"])
+        tailor_result = _good_tailor_result()
+        client = _QueuedClient([_FakeResponse(analysis), _FakeResponse(tailor_result)])
+        generate_or_handoff(JOB, candidate=CANDIDATE, out_dir=out, client=client,
+                            instructions="Emphasise the Python pipeline work.")
+        tailor_prompt = _prompt_text(client.messages.captured[1])
+        assert "Emphasise the Python pipeline work." in tailor_prompt
+        print("PASS test_generate_or_handoff_passes_instructions_to_the_tailor_call")
     _with_tmp_out(run)
 
 
@@ -579,6 +641,9 @@ def test_render_draft_does_not_mutate_the_original_draft_result():
 
 if __name__ == "__main__":
     test_generate_or_handoff_produces_a_draft_on_success()
+    test_generate_or_handoff_language_override_overrides_the_model_guess()
+    test_generate_or_handoff_without_language_keeps_the_model_guess()
+    test_generate_or_handoff_passes_instructions_to_the_tailor_call()
     test_generate_or_handoff_no_client_triggers_handoff()
     test_generate_or_handoff_credit_balance_triggers_handoff()
     test_generate_or_handoff_bad_key_triggers_handoff()

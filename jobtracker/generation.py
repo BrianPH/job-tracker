@@ -141,7 +141,8 @@ def _render(candidate: dict, result: TailorResult, job: dict, lang: str, out_dir
 def generate_or_handoff(job: dict, candidate: Optional[dict] = None,
                         out_dir: Path = OUTPUT_DIR, client=None,
                         set_status: Optional[Callable[[str], None]] = None,
-                        record_store=None) -> dict:
+                        record_store=None, language: Optional[str] = None,
+                        instructions: str = "") -> dict:
     """The ONLY generation entry point jobtracker/webapp.py calls. Returns
     a DRAFT on success -- {"state": "draft", "job":..., "candidate":...,
     "analysis":..., "lang": str, "style_example": str, "result":
@@ -152,10 +153,33 @@ def generate_or_handoff(job: dict, candidate: Optional[dict] = None,
     -- so existing/test callers that don't pass one are unaffected (no
     surprise write to the real data/generation_records.json or a Postgres
     connection attempt during a test run). jobtracker/webapp.py is the one
-    real caller that constructs an actual store and passes it in."""
+    real caller that constructs an actual store and passes it in.
+
+    `language` (E3, browser-extension plan) is an explicit "nl"/"en"
+    override; None (the default, and every pre-E3 caller) keeps the
+    model's own AnalysisResult.language guess. Applied by overwriting
+    `analysis.language` AFTER analyse_vacancy returns, rather than asking
+    the analyse prompt to guess differently -- deterministic (an
+    explicit choice can't be second-guessed by the model) and simpler,
+    since `analysis.language` is already the single value every
+    downstream step (style_example, tailor_application, handoff
+    filenames) reads. Caller is expected to have already validated this
+    against the supported language set -- see api.py's GenerateRequest.
+
+    `instructions` is passed straight through to run_tailor_pipeline;
+    see tailor.tailor_application's docstring for why it cannot add new
+    facts. Not persisted anywhere (not in the draft, not in
+    request.json): a job that goes to JSON handoff loses the
+    instructions for that attempt, and the review page's Regenerate
+    (which re-runs tailor_application directly, not through this
+    function) does not re-apply them either. Out of scope for E3 --
+    both are plain re-tries of the SAME attempt, not a new one, so
+    losing instructions there is a narrower gap than dropping them on
+    a fresh generate call would be."""
     candidate = candidate if candidate is not None else generator.load_candidate()
     job_id = job.get("job_id", "")
-    lang_guess = generator.detect_language(f"{job.get('title','')} {job.get('description','')}")
+    lang_guess = language or generator.detect_language(
+        f"{job.get('title','')} {job.get('description','')}")
 
     try:
         analysis = tailor.analyse_vacancy(job.get("description", ""), client=client,
@@ -165,10 +189,13 @@ def generate_or_handoff(job: dict, candidate: Optional[dict] = None,
                                      analysis=None, out_dir=out_dir, set_status=set_status)
         return {"state": "handoff", "request_path": path, "error": str(e)}
 
+    if language:
+        analysis.language = language
     style_example = generator.example_letter_text(analysis.language)
     try:
         result, errors = tailor.run_tailor_pipeline(job, analysis, candidate, style_example,
                                                      client=client, job_id=job_id,
+                                                     instructions=instructions,
                                                      record_store=record_store)
     except _HANDOFF_EXCEPTIONS as e:
         path = write_handoff_request(job, candidate, analysis.language, str(e),
