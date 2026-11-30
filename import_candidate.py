@@ -1,10 +1,12 @@
 """One-time helper: draft config/candidate.yaml from your CV text (issue #9).
 
 Reads a plain-text export of your CV, sends it to the configured LLM backend
-(GENERATOR_BACKEND, same as CV/letter generation) with a schema-constrained
-prompt, and writes the result as a YAML draft for you to review -- it never
-writes to config/candidate.yaml directly. Read the draft, correct anything
-wrong or missing, then rename/copy it to config/candidate.yaml yourself.
+(GENERATOR_BACKEND -- also used by the web UI's CV upload under
+/settings/candidate, not by CV/letter generation itself) with a
+schema-constrained prompt, and writes the result as a YAML draft for you to
+review -- it never writes to config/candidate.yaml directly. Read the
+draft, correct anything wrong or missing, then rename/copy it to
+config/candidate.yaml yourself.
 
 Usage:
     python import_candidate.py <cv_text_file> [--out config/candidate.draft.yaml]

@@ -259,13 +259,15 @@ python import_candidate.py my_cv.txt --out config/candidate.draft.yaml
 ```
 
 Converts a plain-text export of your CV into a `candidate.yaml`-shaped draft
-via the LLM backend selected by `GENERATOR_BACKEND` (default `ollama`; this
-is the only thing that variable still affects — CV/letter generation itself
-always goes through the Claude API pipeline below). The
-output is for **manual review only** — read it, correct anything wrong or
-missing, then rename/copy it to `config/candidate.yaml` yourself; the script
-never writes there directly. After that one-time bootstrap, `candidate.yaml`
-is the single source of facts for the file-based path.
+via the LLM backend selected by `GENERATOR_BACKEND` (default `ollama`).
+The web UI's CV upload below reads the same resume-drafting path and the
+same `GENERATOR_BACKEND` setting; CV/letter generation itself is separate
+and always goes through the Claude API pipeline below, unaffected by this
+variable. The output is for **manual review only** — read it, correct
+anything wrong or missing, then rename/copy it to `config/candidate.yaml`
+yourself; the script never writes there directly. After that one-time
+bootstrap, `candidate.yaml` is the single source of facts for the
+file-based path.
 
 For most setups, **uploading your CV through `/settings/candidate`** (see
 [Where the facts come from](#where-the-facts-come-from) above) is simpler.
@@ -605,10 +607,15 @@ default `claude-haiku-4-5-20251001`) and tailor (Sonnet,
 `ANTHROPIC_MODEL_WRITE`, default `claude-sonnet-5`). Without
 `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` configured, or on any unrecovered
 API failure, generation writes the JSON handoff described above instead of
-falling back to a local model. `GENERATOR_BACKEND` only affects the one-time
-`import_candidate.py` import helper (see "One-time import helper" above),
-not CV/letter generation itself. A reply that gets cut off by the token
-limit is treated as a failed generation, not returned to the caller
+falling back to a local model. `GENERATOR_BACKEND` affects only the
+resume-drafting path (both `import_candidate.py`, see "One-time import
+helper" above, and the web UI's CV upload under `/settings/candidate`) —
+never CV/letter generation itself. That resume-drafting path reuses
+`ANTHROPIC_MODEL_WRITE` for its model choice when set to `anthropic`, but
+not the real generation pipeline's token budget: it has its own separate
+cap (`jobtracker/scorer.py`'s `ANTHROPIC_MAX_TOKENS_WRITE`), independent
+of the tailor step's own `TAILOR_MAX_TOKENS`. A reply that gets cut off by
+the token limit is treated as a failed generation, not returned to the caller
 truncated.
 
 Scoring is **persona-based**: `config/profile.yaml` defines your career paths
