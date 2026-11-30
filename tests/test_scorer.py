@@ -160,7 +160,7 @@ def test_anthropic_extract_vs_write_model_and_tokens():
         with _fake_anthropic_post({"content": [{"type": "text", "text": "ok"}]}, captured2):
             gen_caller("sys", "user")
         assert captured2[0]["json"]["model"] == ANTHROPIC_MODEL_WRITE
-        assert captured2[0]["json"]["max_tokens"] == 2048
+        assert captured2[0]["json"]["max_tokens"] == 8192
     finally:
         for k, v in saved.items():
             if v is None:

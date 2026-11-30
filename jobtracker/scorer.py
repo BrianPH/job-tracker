@@ -30,7 +30,15 @@ ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_MODEL_EXTRACT = "claude-haiku-4-5-20251001"
 ANTHROPIC_MODEL_WRITE = "claude-sonnet-5"
 ANTHROPIC_MAX_TOKENS_EXTRACT = 512
-ANTHROPIC_MAX_TOKENS_WRITE = 2048
+# 2048 was too small for its one real use (candidate_import.py's resume ->
+# candidate.yaml-shaped draft, used by both the CLI import helper and the
+# web UI's /settings/candidate upload): IMPORT_SYSTEM's schema duplicates
+# every bullet in BOTH nl and en, so a resume with a handful of roles and
+# bullets each routinely needs more than 2048 tokens, truncating a
+# genuinely complete reply instead of only catching runaway ones. Matches
+# generation.py's TAILOR_MAX_TOKENS, the project's existing budget for a
+# comparably-sized structured Sonnet reply.
+ANTHROPIC_MAX_TOKENS_WRITE = 8192
 
 DESC_CHARS = 900
 
