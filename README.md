@@ -133,20 +133,31 @@ Scope: Chrome only, home-LAN access only, and the `activeTab` permission
 model (the extension can read a tab only after the user clicks its
 toolbar icon on that tab).
 
-**Current state (E1 spike):** the extension captures the active tab's
-URL, title, `outerHTML`, `innerText`, and any text selection, and shows
-their lengths in the panel. It does not call `/api/v1` yet — that is the
-next milestone (E2).
+**Current state (E2 MVP):** on a vacancy page, the panel shows whether it
+is already tracked (with status and score) or offers **Opslaan**
+("save") and **Opslaan + genereren** ("save and generate"). Generation
+polls the server and then shows a link to the review page, a handoff
+reason, or download links for the rendered CV/letter, depending on the
+outcome.
 
 **Install (developer mode, Chrome/Chromium/Brave):**
 1. Go to `chrome://extensions`, enable **Developer mode**.
 2. **Load unpacked** → select the `extension/` folder.
-3. Click the extension's toolbar icon on any page to open the side panel,
-   then **Capture active tab**.
+3. Click the toolbar icon to open the side panel. It will show "Not
+   connected" — click **Open settings**.
+4. On the settings page, enter the server URL (for example
+   `http://192.168.1.50:8000`) and the same value as
+   `JOBTRACKER_API_TOKEN` from the server's `.env`, then **Save**. This
+   prompts for permission to reach that one address only, not any other
+   site. **Test connection** confirms the token and URL both work before
+   you rely on them.
+5. Click the toolbar icon again on a vacancy page.
 
-`activeTab` is granted for whichever tab was active when you clicked the
-icon — switching tabs while the panel stays open requires clicking the
-icon again on the new tab before capturing it.
+`activeTab` is granted for whichever tab was active at the moment you
+clicked the icon. Every click re-grants it for the now-active tab and
+tells the panel to re-capture, including when the panel was already
+open — so switching tabs and clicking the icon again is enough; no
+second click inside the panel itself is needed.
 
 ## CV / motivation-letter generation
 
