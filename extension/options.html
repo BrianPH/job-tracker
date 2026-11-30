@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Job Tracker -- settings</title>
+<style>
+  body {
+    font: 14px/1.5 system-ui, sans-serif;
+    margin: 0;
+    padding: 24px;
+    max-width: 480px;
+    color: #1a1a1a;
+  }
+  h1 {
+    font-size: 16px;
+    margin: 0 0 16px;
+  }
+  label {
+    display: block;
+    font-weight: 600;
+    margin: 16px 0 4px;
+  }
+  input {
+    font: inherit;
+    width: 100%;
+    padding: 6px 8px;
+    box-sizing: border-box;
+  }
+  p.hint {
+    font-size: 12px;
+    color: #666;
+    margin: 4px 0 0;
+  }
+  .buttons {
+    margin-top: 20px;
+    display: flex;
+    gap: 8px;
+  }
+  button {
+    font: inherit;
+    padding: 6px 14px;
+    cursor: pointer;
+  }
+  #status {
+    margin-top: 14px;
+    font-size: 13px;
+    white-space: pre-wrap;
+  }
+  #status.ok { color: #0a7a34; }
+  #status.error { color: #b00020; }
+</style>
+</head>
+<body>
+  <h1>Job Tracker -- settings</h1>
+
+  <label for="server-url">Server URL</label>
+  <input id="server-url" type="text" placeholder="http://192.168.1.50:8000" autocomplete="off">
+  <p class="hint">
+    Your home-LAN Job Tracker address. Must be reachable from this
+    computer, with no trailing slash.
+  </p>
+
+  <label for="api-token">API token</label>
+  <input id="api-token" type="password" placeholder="JOBTRACKER_API_TOKEN from .env" autocomplete="off">
+  <p class="hint">
+    The same value as <code>JOBTRACKER_API_TOKEN</code> in the server's
+    <code>.env</code> file.
+  </p>
+
+  <div class="buttons">
+    <button id="save">Save</button>
+    <button id="test">Test connection</button>
+  </div>
+  <div id="status"></div>
+
+  <script src="options.js"></script>
+</body>
+</html>

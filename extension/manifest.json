@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Job Tracker Capture",
-  "version": "0.1.0",
-  "description": "E1 spike: capture the active tab's vacancy text and show its length. No server call yet.",
+  "version": "0.2.0",
+  "description": "Save vacancy pages to Job Tracker and generate a tailored CV/letter from the side panel.",
   "minimum_chrome_version": "116",
-  "permissions": ["sidePanel", "activeTab", "scripting"],
+  "permissions": ["sidePanel", "activeTab", "scripting", "storage"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
   "action": {
     "default_title": "Open Job Tracker panel"
   },
@@ -13,5 +14,9 @@
   },
   "side_panel": {
     "default_path": "sidepanel.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   }
 }
