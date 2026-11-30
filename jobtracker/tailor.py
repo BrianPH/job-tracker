@@ -302,6 +302,7 @@ def tailor_application(job: dict, analysis: AnalysisResult, candidate: dict,
                        style_example: str = "", client=None,
                        model: Optional[str] = None,
                        retry_errors: Optional[List[str]] = None,
+                       instructions: str = "",
                        job_id: Optional[str] = None, record_store=None) -> TailorResult:
     """Sonnet call: analysis + bullet bank + style example -> structured
     TailorResult. `style_example` is prior letters by the same candidate
@@ -310,6 +311,17 @@ def tailor_application(job: dict, analysis: AnalysisResult, candidate: dict,
     `generation_schema.validate_tailor_result`'s blocking-error list from a
     PRIOR call against this same vacancy -- appended to the prompt so the
     model can see exactly which ids it got wrong, rather than retrying blind.
+
+    `instructions` (E3, browser-extension plan) is short free text the
+    candidate typed for this one application (e.g. "emphasise the Python
+    work") -- appended as its own clearly-labeled block, explicitly
+    scoped to style/emphasis so it cannot be mistaken by the model for a
+    new fact, and deliberately NOT added to tailor.allowed_terms()/
+    generation_schema.ground_tailor_result's extra_allowed_terms: if the
+    model's reply echoes something from `instructions` that reads as an
+    invented fact anyway, the review page's existing grounding check
+    must still flag it exactly as it would for any other unverified
+    term -- instructions get no special exemption from that check.
 
     issue #13: the user content is TWO blocks, facts first (cached) then the
     vacancy-specific part (never cached, changes every call) -- caching
@@ -331,6 +343,14 @@ def tailor_application(job: dict, analysis: AnalysisResult, candidate: dict,
         f"Keywords: {', '.join(analysis.keywords)}\n\n"
         f"Write the tailored CV/letter result now, in {_lang_name(lang)}."
     )
+    if instructions:
+        vacancy_block += (
+            "\n\nCANDIDATE'S INSTRUCTIONS FOR THIS APPLICATION (style/emphasis "
+            "guidance only -- select and order from the bullet bank/skills above "
+            "accordingly, but do not treat this as a source of new facts; every "
+            "fact in your reply must still come from the bullet bank, education, "
+            "skills, or the vacancy/analysis above):\n" + instructions
+        )
     if retry_errors:
         vacancy_block += (
             "\n\nYour previous reply failed validation for these reasons -- "
@@ -362,7 +382,7 @@ def tailor_application(job: dict, analysis: AnalysisResult, candidate: dict,
 
 def run_tailor_pipeline(job: dict, analysis: AnalysisResult, candidate: dict,
                         style_example: str = "", client=None,
-                        model: Optional[str] = None,
+                        model: Optional[str] = None, instructions: str = "",
                         job_id: Optional[str] = None, record_store=None
                         ) -> Tuple[TailorResult, List[str]]:
     """issue #11/M3b: `tailor_application` plus ONE retry when the reply is
@@ -375,16 +395,19 @@ def run_tailor_pipeline(job: dict, analysis: AnalysisResult, candidate: dict,
     raises on a validation failure, only on an SDK/truncation error from
     `tailor_application`. issue #13: the retry is a SEPARATE API call that
     reuses the SAME facts block, so it gets its own generation_records row
-    and its own shot at a cache read."""
+    and its own shot at a cache read. `instructions` (E3) is passed to BOTH
+    the initial call and the retry -- a validator-failure retry must not
+    silently drop the candidate's own style/emphasis guidance."""
     client = client if client is not None else make_client()
 
     result = tailor_application(job, analysis, candidate, style_example,
-                                client=client, model=model,
+                                client=client, model=model, instructions=instructions,
                                 job_id=job_id, record_store=record_store)
     errors = validate_tailor_result(result, candidate)
     if errors:
         result = tailor_application(job, analysis, candidate, style_example,
                                     client=client, model=model, retry_errors=errors,
+                                    instructions=instructions,
                                     job_id=job_id, record_store=record_store)
         errors = validate_tailor_result(result, candidate)
     return result, errors

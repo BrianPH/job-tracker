@@ -259,6 +259,61 @@ def test_tailor_application_caps_description_at_desc_chars():
     print("PASS test_tailor_application_caps_description_at_desc_chars")
 
 
+def test_tailor_application_includes_instructions_block():
+    client = _FakeClient(_FakeResponse(_sample_tailor_result()))
+    job = {"title": "Data Engineer", "company": "Acme", "description": "Build things."}
+    analysis = AnalysisResult(language="en")
+    tailor_application(job, analysis, CANDIDATE, client=client,
+                       instructions="Emphasise the Python pipeline work.")
+    prompt = _prompt_text(client.captured[0])
+    assert "CANDIDATE'S INSTRUCTIONS FOR THIS APPLICATION" in prompt
+    assert "Emphasise the Python pipeline work." in prompt
+    print("PASS test_tailor_application_includes_instructions_block")
+
+
+def test_tailor_application_without_instructions_omits_the_block():
+    client = _FakeClient(_FakeResponse(_sample_tailor_result()))
+    job = {"title": "Data Engineer", "company": "Acme", "description": "Build things."}
+    analysis = AnalysisResult(language="en")
+    tailor_application(job, analysis, CANDIDATE, client=client)
+    prompt = _prompt_text(client.captured[0])
+    assert "CANDIDATE'S INSTRUCTIONS" not in prompt
+    print("PASS test_tailor_application_without_instructions_omits_the_block")
+
+
+def test_run_tailor_pipeline_passes_instructions_to_the_retry_call_too():
+    # A validator-failure retry (run_tailor_pipeline's own retry, not the
+    # review page's Regenerate) must not silently drop the candidate's
+    # instructions on the second attempt.
+    bad = TailorResult(language="en", profile="A tailored profile. " * 10,
+                       experience_order=["examplecorp"],
+                       bullets={"examplecorp": ["no-such-bullet"]},
+                       letter_paragraphs=["Paragraph one. " * 20, "Paragraph two. " * 20])
+    good = _sample_tailor_result()
+    client = _SequentialClient([_FakeResponse(bad), _FakeResponse(good)])
+    job = {"title": "Data Engineer", "company": "Acme", "description": "Build things."}
+    analysis = AnalysisResult(language="en")
+    run_tailor_pipeline(job, analysis, CANDIDATE, client=client,
+                        instructions="Keep it concise.")
+    assert len(client.captured) == 2
+    assert "Keep it concise." in _prompt_text(client.captured[0])
+    assert "Keep it concise." in _prompt_text(client.captured[1])
+    print("PASS test_run_tailor_pipeline_passes_instructions_to_the_retry_call_too")
+
+
+def test_allowed_terms_has_no_instructions_parameter():
+    # Pins down the mechanism tailor_application's docstring relies on:
+    # allowed_terms() -- generation_schema.ground_tailor_result's
+    # extra_allowed_terms source on the review page -- takes no
+    # `instructions` argument at all, so a candidate's free-text
+    # instructions can never widen what the grounding check treats as an
+    # already-known fact. A future edit that threads instructions into
+    # allowed_terms() by mistake would fail this signature check.
+    import inspect
+    assert "instructions" not in inspect.signature(allowed_terms).parameters
+    print("PASS test_allowed_terms_has_no_instructions_parameter")
+
+
 def test_allowed_terms_includes_company_and_keywords():
     job = {"title": "Data Engineer", "company": "Initech", "description": "Build things."}
     analysis = AnalysisResult(language="en", keywords=["Kubernetes", "AWS"])
@@ -615,6 +670,10 @@ if __name__ == "__main__":
     test_allowed_terms_includes_company_and_keywords()
     test_allowed_terms_splits_multi_word_keywords()
     test_allowed_terms_skips_missing_company()
+    test_allowed_terms_has_no_instructions_parameter()
+    test_tailor_application_includes_instructions_block()
+    test_tailor_application_without_instructions_omits_the_block()
+    test_run_tailor_pipeline_passes_instructions_to_the_retry_call_too()
     test_analyse_vacancy_caps_vacancy_text_at_desc_chars()
     test_tailor_application_caps_description_at_desc_chars()
     test_tailor_application_includes_retry_errors_in_prompt()
