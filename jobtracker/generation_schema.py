@@ -61,7 +61,7 @@ class TailorResult(BaseModel):
     experience_order: List[str] = Field(default_factory=list)  # role ids
     bullets: Dict[str, List[str]] = Field(default_factory=dict)  # role id -> [bullet id]
     skills: List[str] = Field(default_factory=list)  # skill names, ordered subset
-    letter_paragraphs: List[str] = Field(default_factory=list)  # 4-6 paragraphs
+    letter_paragraphs: List[str] = Field(default_factory=list)  # 3-4 paragraphs
     requirement_map: List[RequirementMapEntry] = Field(default_factory=list)
     notes_for_candidate: List[str] = Field(default_factory=list)
 
@@ -70,7 +70,7 @@ class TailorResult(BaseModel):
 # Validator (pure code, no model) -- shared by the live and handoff paths     #
 # --------------------------------------------------------------------------- #
 PROFILE_WORD_RANGE = (40, 100)  # a little looser than the prompt's 55-85 target
-LETTER_WORD_RANGE = (200, 450)  # a little looser than the prompt's 250-400 target
+LETTER_WORD_RANGE = (150, 330)  # a little looser than the prompt's 180-280 target
 
 
 def _word_count(text: str) -> int:
