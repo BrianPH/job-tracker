@@ -1,5 +1,5 @@
 // E1 spike only: capture the active tab and show text lengths. No server
-// call yet -- that's E2 (see /workspace/plans/job-tracker-browser-extension.md).
+// call yet -- that's a later milestone.
 
 const errorEl = document.getElementById("error");
 const resultEl = document.getElementById("result");
