@@ -31,12 +31,18 @@
   button.secondary {
     background: none;
   }
-  input[type="text"] {
+  input[type="text"], select {
     font: inherit;
     width: 100%;
     padding: 5px 7px;
     box-sizing: border-box;
     margin-top: 4px;
+  }
+  label.field {
+    display: block;
+    font-size: 12px;
+    color: #444;
+    margin-top: 8px;
   }
   .meta {
     color: #555;
@@ -92,6 +98,15 @@
     <h2 id="nt-title"></h2>
     <p class="meta" id="nt-url"></p>
     <p class="hint">Not tracked yet.</p>
+    <label class="field" for="nt-language">Language</label>
+    <select id="nt-language">
+      <option value="">Auto</option>
+      <option value="nl">Dutch</option>
+      <option value="en">English</option>
+    </select>
+    <label class="field" for="nt-instructions">Instructions (optional)</label>
+    <input type="text" id="nt-instructions" maxlength="300"
+          placeholder="e.g. emphasise the Python pipeline work">
     <button id="save-only">Opslaan</button>
     <button id="save-and-generate">Opslaan + genereren</button>
   </section>
@@ -103,6 +118,15 @@
       Status: <span id="tr-status"></span>
       &nbsp;Score: <span class="score" id="tr-score"></span>
     </p>
+    <label class="field" for="tr-language">Language</label>
+    <select id="tr-language">
+      <option value="">Auto</option>
+      <option value="nl">Dutch</option>
+      <option value="en">English</option>
+    </select>
+    <label class="field" for="tr-instructions">Instructions (optional)</label>
+    <input type="text" id="tr-instructions" maxlength="300"
+          placeholder="e.g. emphasise the Python pipeline work">
     <button id="generate">Genereren</button>
     <button id="open-in-tracker-1" class="secondary">Open in Job Tracker</button>
   </section>

@@ -98,8 +98,14 @@ async function ingest(captured) {
   });
 }
 
-async function startGenerate(jobId) {
-  return apiFetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/generate`, { method: "POST" });
+async function startGenerate(jobId, language, instructions) {
+  return apiFetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/generate`, {
+    method: "POST",
+    // language: "" (the "Auto" <option>) means "no override" server-side
+    // too -- send null rather than an empty string so GenerateRequest's
+    // Optional[Literal["nl","en"]] accepts it instead of 422ing on "".
+    body: JSON.stringify({ language: language || null, instructions: instructions || "" }),
+  });
 }
 
 async function fetchGeneration(jobId) {
@@ -216,15 +222,21 @@ function renderTracked(run) {
   document.getElementById("tr-score").textContent =
     job.score === null || job.score === undefined ? "–" : job.score;
   showView("tracked");
-  document.getElementById("generate").onclick = () => runGenerate(session.jobId, run);
+  document.getElementById("generate").onclick = () => {
+    // Read at click time, not render time -- the user may have typed
+    // into these fields after the view was rendered.
+    const language = document.getElementById("tr-language").value;
+    const instructions = document.getElementById("tr-instructions").value.trim();
+    runGenerate(session.jobId, run, language, instructions);
+  };
   document.getElementById("open-in-tracker-1").onclick = () => openInJobTracker(session.jobId);
 }
 
-async function runGenerate(jobId, run) {
+async function runGenerate(jobId, run, language, instructions) {
   if (isStaleRun(run)) return;
   showView("generating");
   try {
-    await startGenerate(jobId);
+    await startGenerate(jobId, language, instructions);
   } catch (err) {
     if (isStaleRun(run)) return;
     showApiError(err);
@@ -242,10 +254,14 @@ function renderNotTracked(run) {
   document.getElementById("nt-url").textContent = session.captured.url;
   showView("not-tracked");
   document.getElementById("save-only").onclick = () => save(false, run);
-  document.getElementById("save-and-generate").onclick = () => save(true, run);
+  document.getElementById("save-and-generate").onclick = () => {
+    const language = document.getElementById("nt-language").value;
+    const instructions = document.getElementById("nt-instructions").value.trim();
+    save(true, run, language, instructions);
+  };
 }
 
-async function save(andGenerate, run) {
+async function save(andGenerate, run, language, instructions) {
   if (isStaleRun(run)) return;
   showView("loading");
   let job;
@@ -260,7 +276,7 @@ async function save(andGenerate, run) {
   session.jobId = job.job_id;
   session.job = { ...job, score: null };
   if (andGenerate) {
-    await runGenerate(session.jobId, run);
+    await runGenerate(session.jobId, run, language, instructions);
   } else {
     try {
       const gen = await fetchGeneration(session.jobId);

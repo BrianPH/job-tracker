@@ -133,12 +133,17 @@ Scope: Chrome only, home-LAN access only, and the `activeTab` permission
 model (the extension can read a tab only after the user clicks its
 toolbar icon on that tab).
 
-**Current state (E2 MVP):** on a vacancy page, the panel shows whether it
+**Current state (E3):** on a vacancy page, the panel shows whether it
 is already tracked (with status and score) or offers **Opslaan**
-("save") and **Opslaan + genereren** ("save and generate"). Generation
-polls the server and then shows a link to the review page, a handoff
-reason, or download links for the rendered CV/letter, depending on the
-outcome.
+("save") and **Opslaan + genereren** ("save and generate"). Both offer
+an optional language choice (auto/Dutch/English) and a short free-text
+instructions field, for example "emphasise the Python pipeline work".
+The instructions field only steers style and emphasis: it cannot add a
+fact the CV or letter would otherwise lack, since the server's existing
+fact-grounding check on the review page applies to every generation the
+same way, instructions or not. Generation polls the server and then
+shows a link to the review page, a handoff reason, or download links
+for the rendered CV/letter, depending on the outcome.
 
 **Install (developer mode, Chrome/Chromium/Brave):**
 1. Go to `chrome://extensions`, enable **Developer mode**.
@@ -750,7 +755,8 @@ config/profile.yaml ───┘       ▲                                      
 - [x] Token-protected `/api/v1` JSON API (lookup/ingest/generate/status) for
       a planned browser extension; ingested jobs now persist in the job
       store and survive a restart
-- [ ] Chrome side-panel extension itself (captures the active tab and talks
-      to `/api/v1`)
+- [x] Chrome side-panel extension (`extension/`): captures the active tab,
+      looks up/saves/generates via `/api/v1`, with an optional language
+      choice and a free-text instructions field for generation
 - [ ] E-mail/Slack digest of new high-score matches
 - [ ] Playwright-based adapter for JS-rendered career sites
