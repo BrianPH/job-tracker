@@ -187,10 +187,12 @@ function renderGeneration(gen, run) {
 }
 
 async function pollGeneration(run) {
-  if (isStaleRun(run)) {
-    stopPolling();
-    return;
-  }
+  // No stopPolling() here on a stale run: `pollTimer` is a single global
+  // with no owner, and by construction a newer run already cleared
+  // whatever timer belonged to THIS run when it started -- calling
+  // stopPolling() again from a stale tick that is still executing could
+  // clear the NEWER run's live timer instead.
+  if (isStaleRun(run)) return;
   let gen;
   try {
     gen = await fetchGeneration(session.jobId);
@@ -199,10 +201,7 @@ async function pollGeneration(run) {
     // single failed tick as an error.
     return;
   }
-  if (isStaleRun(run)) {
-    stopPolling();
-    return;
-  }
+  if (isStaleRun(run)) return;
   if (gen.state !== "running") {
     renderGeneration(gen, run);
   }
