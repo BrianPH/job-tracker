@@ -1000,8 +1000,6 @@ def main():
         assert r.status_code == 202
         assert r.json() == {"job_id": "test:1", "state": "running", "already_running": False}
         print("PASS /api/v1/jobs/{id}/generate starts generation and returns 202")
-        webapp.GENERATION.pop("test:1", None)
-        webapp.DRAFTS.pop("test:1", None)
 
         # --- E3: language override + instructions passed through to the
         # background worker, not silently dropped by the route. ---------- #
@@ -1018,9 +1016,12 @@ def main():
         assert r.status_code == 202
         assert captured_worker_args == [("nl", "Keep it short.")]
         print("PASS /api/v1/jobs/{id}/generate passes language/instructions to the worker")
-        webapp.GENERATION.pop("test:1", None)
-        webapp.DRAFTS.pop("test:1", None)
 
+        # A 422 from the request body's own validation (Pydantic) happens
+        # before _start_generation ever runs, so GENERATION/DRAFTS must
+        # stay exactly as the previous (successful) call left them --
+        # confirmed by the "reports the generation state" check right
+        # after, which still expects "draft" from the call above.
         r = client.post("/api/v1/jobs/test:1/generate", json={"language": "fr"}, headers=auth)
         assert r.status_code == 422
         print("PASS /api/v1/jobs/{id}/generate rejects a language outside nl/en")
