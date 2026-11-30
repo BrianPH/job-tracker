@@ -17,7 +17,20 @@
 // synchronously within it (no `await` before this call) to still count
 // as happening within that user gesture.
 chrome.action.onClicked.addListener((tab) => {
-  if (tab.windowId !== undefined) {
-    chrome.sidePanel.open({ windowId: tab.windowId });
-  }
+  if (tab.windowId === undefined) return;
+  // Synchronous, no await before it -- see the comment above.
+  chrome.sidePanel.open({ windowId: tab.windowId });
+
+  // sidePanel.open() is a no-op if the panel is already open for this
+  // window (switching tabs with the panel pinned open, then clicking the
+  // icon again on the new tab): no error, but also no page (re)load, so
+  // sidepanel.js's own init()-on-load would never fire again. Each
+  // onClicked DOES freshly grant activeTab for whichever tab is active
+  // now, though, so tell the (possibly already-open) panel to recapture
+  // -- this is what makes "click the icon again on the new tab" actually
+  // work, not just the first-open case.
+  chrome.runtime.sendMessage({ type: "jobtracker-recapture" }).catch(() => {
+    // No receiver yet (panel's first open, still loading its own
+    // init()) -- harmless, that initial load already covers it.
+  });
 });
